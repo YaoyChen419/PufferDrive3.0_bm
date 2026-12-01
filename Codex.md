@@ -62,7 +62,7 @@ mask 表示当前帧对应的下一动作是否可作为学习样本，上一动
 
 ### 回放与训练时钟
 
-采集输出沿用学习器既有 TensorDict 字段：根层为 `observations` 和 `actions`，`next` 下为 `observations`、`rewards`、`dones`、`truncations`。单步回放抽样时填写 `effective_n_steps=1`。agent ID 只用于配对和回放写入。
+采集输出沿用学习器既有 TensorDict 字段：根层为 `observations` 和 `actions`，`next` 下为 `observations`、`rewards`、`dones`、`truncations`。Drive 单步回放直接使用标量折扣 `gamma`。agent ID 只用于配对和回放写入。
 
 原始均匀回放按 agent 槽位整批写入，并从每个槽位均匀抽取历史。3.0 每包的有效样本量会变化。建议在平台侧为每个 agent 槽位单独记录写入位置和有效条数，在有数据的槽位上沿用等额、槽内均匀抽样。空槽排除在抽样外，记录参与抽样的槽位数和实际训练条数。完全有效时，用同样的抽样数量核对与原始回放的对应关系。若实际训练需要固定批量补齐或全局均匀抽样，先单独评估它对样本权重的影响。
 
@@ -163,3 +163,8 @@ Actor、Q1 和 Q2 分别构造一套 3.0 DriveBackbone，各自接原始 FastDSA
 | 2026-12-01 | opengigaflow/fast_dsac.py、opengigaflow/ocean/torch.py | FastDSAC 的 Actor 更新只计算双 Q 均值，跳过两路标准差。按实际执行的矩阵乘法更新 Actor 阶段 MFU 估算。PPO rollout 的观测由 train.rollout_dtype 决定，当前默认为 FP16。 | CPU 定点对照覆盖共享和独立 Critic 主干，双 Q 均值及动作梯度逐元素一致。确认 Actor 路径不执行标准差分支，Critic 完整前向仍可训练标准差。两种 Actor 路径均通过 torch.compile 的 aot_eager 验证。4090 的编译吞吐待实测。 |
 | 2026-12-01 | opengigaflow/fast_dsac.py、opengigaflow/rl.py | FastDSAC 回放按 train.rollout_dtype 保存当前观测和下一观测，采样后转回 FP32。回放容量检查按实际存储字节计算。16 workers、128 步、PER 开启时，默认 FP16 回放约 6.50 GiB，FP32 约 12.94 GiB。 | CPU 对照验证均匀回放、PER、环形覆盖及新旧存档跨精度恢复。FP16 传输输入下，固定种子的整批学习数据、PER 权重和回写值与 FP32 回放逐项一致。4090 峰值待实测。 |
 | 2026-12-01 | opengigaflow/fast_dsac.py、opengigaflow/ocean/torch.py、opengigaflow/rl.py、配置 YAML | 新 FastDSAC 训练沿用 3.0 主干，Actor 头和独立的 Q1／Q2 头各用一层隐藏层，宽度读取 policy.actor_hidden_size 和 policy.critic_hidden_size。默认宽度 256，在线参数 7,878,153。fastdsac.total_timesteps 以 agent-step 为单位，向上取整为内部 total_rounds，学习率调度和 PER beta 使用该轮数。空值沿用原默认采集轮数，续训沿用存档预算。旧存档读取原宽头和旧轮数，300M 步的新实验传 fastdsac.total_timesteps=300000000。 | 真实 Drive C 环境的 CPU 短跑设定 705 步，704 步保存后续训，768 步完成，完成 2 次 Critic、1 次 Actor 更新且 PER beta 到 1。确认新旧 Actor 权重均可加载，双 Q 均值路径能传回动作梯度。验证关闭编译，4090 稳态 SPS 与长期 Actor 梯度待测。 |
+| 2026-12-01 | opengigaflow/fast_dsac.py、opengigaflow/ocean/torch.py | FastDSAC 从 Drive 动作空间读取边界。用执行动作训练在线 Q，并将 Actor 查询 Q 和 TD 目标动作限制在同一范围内。高斯提议继续提供对数概率和熵。 | CPU 和 CUDA 定点验证覆盖两个 Q 调用、逐维非对称边界及反传。范围内动作保留 Q 梯度，越界动作的 Q 梯度为 0。验证使用替身网络且关闭编译，长期驾驶曲线待测。 |
+| 2026-12-01 | opengigaflow/rl.py、opengigaflow/config/opengigaflow.yaml | FastDSAC 复用 PPO 的单卡种子规则。向量环境构造使用 vec.seed 与 train.seed 派生的环境种子，重置使用 train.seed。两条路径默认开启 train.normalize_rewards，共用 sign(r) × log1p(abs(r))。FastDSAC 回放保存原始环境奖励，采样后对学习奖励做变换。面板细分收包、回放写入、推理与发送、学习采样和更新。待办：FastDSAC 的 FP32 matmul 精度固定为 high，PPO 读取 train.tf32 和 train.torch_deterministic。后续再对齐。 | 真实 Drive CPU 短跑完成 960 agent-step 和 8 次 Critic 更新，核对环境初始化和重置种子、原始回放奖励、实际学习奖励及所有新增计时项。验证关闭编译，4090 吞吐待实测。 |
+| 2026-12-01 | opengigaflow/fast_dsac.py、opengigaflow/ocean/torch.py、opengigaflow/rl.py | 采集 Actor 只采样动作。Drive 单步回放使用标量折扣，双 Q 共用 Bellman 目标，各自计算分布截断。编译函数返回训练指标和 PER 误差，日志容器写入及优先级回写放在编译区外。 | 固定种子对照验证 CPU 和 CUDA 的动作、损失、梯度范数、更新后参数和 PER 误差逐项一致，覆盖单步、显式多步字段、有无 PER 及两种双 Q 目标选法。aot_eager 验证编译更新。真实 Drive CPU 完成 960 agent-step、8 次 Critic 和 4 次 Actor 更新。4090 默认编译模式的 SPS 待实测。 |
+| 2026-12-01 | opengigaflow/rl.py、opengigaflow/config/opengigaflow.yaml | 新 FastDSAC 训练默认与 PPO 共用 train.total_timesteps，fastdsac.total_timesteps 留给单次覆盖。续训沿用存档预算。启动指令只列算法入口及本次偏离 YAML 默认值的配置，调试按需显式传值。 | 定点核对共享默认值、300M agent-step 换算、独立覆盖及新旧存档的预算恢复。 |
+| 2026-12-02 | README.md | 补充单卡 FastDSAC 的 300M agent-step 启动示例，说明共用默认配置、SwanLab 和模型输出位置。 | 检查 Bash 语法、配置键及 32 workers 时的预算换算。 |

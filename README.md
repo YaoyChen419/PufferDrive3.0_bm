@@ -86,6 +86,40 @@ torchrun --standalone --nnodes=1 --nproc-per-node=8 -m opengigaflow.rl train tra
 On SLURM, `RUN_NAME=<run> sbatch scripts/slurm/train.sh` trains one run on the nodes of its allocation and then
 runs the self-play evaluation; its arguments are config overrides.
 
+
+### FastDSAC
+
+Use the same `opengigaflow train` entry point with `fastdsac.enabled=true`. Install the `fastdsac` and
+`swanlab` project extras in the training environment. CUDA training also uses `cuda-bindings` for the
+Tensor Core measurement at startup. Use bindings compatible with the installed CUDA toolkit.
+
+The following single-GPU example uses 32 workers, a replay capacity of 64 transitions per agent slot,
+a learning batch of 65,536 and prioritized replay. The shared `train.total_timesteps` is in agent-steps.
+With this worker count, the 300M budget rounds up to 300,023,808 agent-steps.
+
+```bash
+RUN="fastdsac-w32-buf64-head256-per-300m-$(date +%Y%m%d-%H%M%S)"
+LOGDIR="$PWD/swanlog/$RUN"
+mkdir -p "$LOGDIR" &&
+SWANLAB_LOGDIR="$LOGDIR" opengigaflow train \
+    fastdsac.enabled=true \
+    run_name="$RUN" \
+    train.data_dir="experiments/$RUN" \
+    train.total_timesteps=300000000 \
+    vec.num_envs=32 \
+    fastdsac.buffer_size=64 \
+    fastdsac.batch_size=65536 \
+    fastdsac.per.enabled=true \
+    fastdsac.checkpoint_format=weights \
+    swanlab=true
+```
+
+The default vector settings start 32 workers for this example and receive 16 at a time. The command uses
+the YAML defaults for FP16 replay observations, reward normalization and compilation. SwanLab uses the
+`opengigaflow` project and displays `run_name` as the experiment name. Local SwanLab logs go to
+`swanlog/$RUN`, and the final evaluation weights go to `experiments/$RUN/fastdsac_model.pt`.
+Use the default `full` checkpoint format when training state and replay are needed for resuming a run.
+
 ## Evaluation
 
 Each evaluation loads a checkpoint from a training run, e.g. `experiments/<run>/final_model.pt`, with the run's
