@@ -1311,6 +1311,11 @@ def build_fastdsac(
 
     meanstd = TensorDict({"mean_std1": None, "mean_std2": None})
 
+    def actor_update_due(global_step, update_index):
+        if args.num_updates > 1:
+            return update_index % args.policy_frequency == 1
+        return global_step % args.policy_frequency == 0
+
     def update(data, global_step, update_index, logs_dict=None, *, priority_feedback=None):
         # update_index is zero-based within the current num_updates block.
         if logs_dict is None:
@@ -1331,10 +1336,7 @@ def build_fastdsac(
         logs_dict = update_main(data, meanstd, logs_dict)
         if priority_feedback is not None:
             priority_feedback(data, logs_dict.pop("_per_td_errors"))
-        if args.num_updates > 1:
-            if update_index % args.policy_frequency == 1:
-                logs_dict = update_pol(data, logs_dict)
-        elif global_step % args.policy_frequency == 0:
+        if actor_update_due(global_step, update_index):
             logs_dict = update_pol(data, logs_dict)
         soft_update(qnet, qnet_target, args.tau)
         return logs_dict
@@ -1374,5 +1376,6 @@ def build_fastdsac(
         normalize_reward=normalize_reward,
         update_stats=update_stats if args.reward_normalization else None,
         update=update,
+        actor_update_due=actor_update_due,
         step_schedulers=step_schedulers,
     )

@@ -215,6 +215,8 @@ class TrainingDashboard:
         summary.add_row(f"{VALUE_COLOR}Params", abbreviate(self.model_size))
         summary.add_row(f"{VALUE_COLOR}Steps", abbreviate(agent_steps))
         summary.add_row(f"{VALUE_COLOR}SPS", abbreviate(sps))
+        if getattr(self, "mfu", None) is not None:
+            summary.add_row(f"{VALUE_COLOR}MFU", f"{VALUE_COLOR}{self.mfu:.2f}%")
         summary.add_row(f"{VALUE_COLOR}{self.progress_label}", f"{VALUE_COLOR}{self.epoch}")
         summary.add_row(f"{VALUE_COLOR}Uptime", duration(self.uptime))
         summary.add_row(f"{VALUE_COLOR}Remaining", remaining)
@@ -1360,7 +1362,9 @@ class FastDSACCollector:
         from tensordict import TensorDict
 
         observations, rewards, terminals, truncations, infos, agent_ids, masks = self.vecenv.recv()
-        self.observations = torch.tensor(observations, dtype=torch.float32, device=self.device)
+        self.observations = torch.as_tensor(observations).to(
+            device=self.device, dtype=torch.float32, non_blocking=self.device.type == "cuda", copy=True
+        )
         self.agent_ids = np.array(agent_ids, copy=True)
         self.action_masks = np.array(masks, dtype=np.bool_, copy=True)
 
@@ -1431,6 +1435,21 @@ class FastDSACMonitor(TrainingDashboard):
             for parameter in model.parameters()
             if parameter.requires_grad
         )
+        self.peak_flops_per_second = None
+        self.mfu = None
+        self.round_events = []
+        self.update_flops = 0
+        if collector.device.type == "cuda":
+            from opengigaflow.tensor_core_peak import measure_tensor_core_peak_flops_per_second
+
+            self.peak_flops_per_second = measure_tensor_core_peak_flops_per_second(collector.device)
+            self.rollout_flops_per_transition, self.critic_flops_per_transition, self.actor_flops_per_transition = (
+                drive_torch.fastdsac_matmul_flops(learner.actor, learner.qnet, learner.qnet_target)
+            )
+            peak_tflops = self.peak_flops_per_second / FLOPS_PER_TFLOP
+            print(f"{torch.cuda.get_device_name(collector.device)} tensor-core peak {peak_tflops:.1f} TFLOP/s (bf16, fp32 accumulation)")
+            self.logger.log_config({"peak_tensor_core_tflops": peak_tflops})
+
         self.epoch = self.global_step = self.last_log_step = self.last_updates = 0
         self.start_time = self.last_log_time = time.time()
         self.profile = Profile()
@@ -1440,6 +1459,25 @@ class FastDSACMonitor(TrainingDashboard):
         self.last_stats = {}
         self.best_score = -float("inf")
         self.losses = {}
+
+    def flop_utilization(self):
+        if not self.round_events:
+            return {}
+
+        self.round_events[-1][-1].synchronize()
+        collect_seconds = sum(start.elapsed_time(update) for start, update, _ in self.round_events) / 1000
+        train_seconds = sum(update.elapsed_time(end) for _, update, end in self.round_events) / 1000
+        rollout_flops = (self.global_step - self.last_log_step) * self.rollout_flops_per_transition
+        window_seconds = time.time() - self.last_log_time
+        peak = self.peak_flops_per_second
+        window = {"MFU": (rollout_flops + self.update_flops, peak * window_seconds)}
+        if collect_seconds > 0:
+            window["MFU_rollout"] = (rollout_flops, peak * collect_seconds)
+        if train_seconds > 0:
+            window["MFU_train"] = (self.update_flops, peak * train_seconds)
+        self.round_events.clear()
+        self.update_flops = 0
+        return pooled_flop_utilization_percent([window])
 
     def report(self, collection_round, stats, *, final=False):
         self.epoch = collection_round
@@ -1464,6 +1502,9 @@ class FastDSACMonitor(TrainingDashboard):
             "fastdsac/sampled_transitions": stats["sampled_transitions"],
             "fastdsac/critic_updates": stats["updates"],
         }
+        mfu_metrics = self.flop_utilization()
+        logs.update(mfu_metrics)
+        self.mfu = mfu_metrics.get("MFU")
         if "per_beta" in stats:
             logs["fastdsac/per_beta"] = stats["per_beta"]
         self.logger.log(logs, self.global_step)
@@ -1527,7 +1568,11 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
     from dataclasses import asdict
 
     model = state["model"]
-    if model["fastdsac_args"] != asdict(learner.args):
+    learner_args = asdict(learner.args)
+    saved_args = model["fastdsac_args"]
+    if not learner_args["compile"] and not saved_args["compile"]:
+        saved_args = {**saved_args, "compile_mode": learner_args["compile_mode"]}
+    if saved_args != learner_args:
         raise opengigaflow.APIUsageError("FastDSAC resume requires matching learner settings, including total_timesteps")
     for section in ("env", "vec", "policy"):
         if model["config"][section] != args[section]:
@@ -1583,6 +1628,9 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     if start_round == stop_round:
         return
 
+    vecenv = collector.vecenv
+    collect_affinity = hasattr(vecenv, "bind_driver_thread")
+    timing_stream = torch.cuda.current_stream(collector.device) if monitor.peak_flops_per_second is not None else None
     collector.reset(config["vec"]["seed"])
     for round_index in range(start_round, stop_round + 1):
         if collector.device.type == "cuda":
@@ -1590,15 +1638,27 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
 
         if round_index > start_round:
             monitor.profile("eval", round_index - 1)
-        for _ in range(groups):
-            observations, ids, transitions, infos = collector.receive()
-            accumulate_training_infos(monitor.env_metric_sums, infos)
-            if ids.size:
-                replay.extend(ids, transitions)
-                stats["valid_transitions"] += ids.size
-            send_fastdsac_actions(collector, learner, observations)
+        events = None
+        if timing_stream is not None and round_index > start_round:
+            events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(3))
+            events[0].record(timing_stream)
+        if collect_affinity:
+            vecenv.bind_driver_thread()
+        try:
+            for _ in range(groups):
+                observations, ids, transitions, infos = collector.receive()
+                accumulate_training_infos(monitor.env_metric_sums, infos)
+                if ids.size:
+                    replay.extend(ids, transitions)
+                    stats["valid_transitions"] += ids.size
+                send_fastdsac_actions(collector, learner, observations)
+        finally:
+            if collect_affinity:
+                vecenv.release_driver_thread()
 
         if round_index > start_round:
+            if events is not None:
+                events[1].record(timing_stream)
             global_step = round_index - 1
             monitor.profile("train", global_step)
             stats["agent_steps"] += num_agents
@@ -1614,8 +1674,16 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                     stats["sampled_transitions"] += batch.batch_size[0]
                     logs = learner.update(batch, global_step, update_index, logs, priority_feedback=priority_feedback)
                     stats["updates"] += 1
+                    if events is not None:
+                        flops_per_transition = monitor.critic_flops_per_transition
+                        if learner.actor_update_due(global_step, update_index):
+                            flops_per_transition += monitor.actor_flops_per_transition
+                        monitor.update_flops += batch.batch_size[0] * flops_per_transition
                 stats["losses"] = logs
             learner.step_schedulers()
+            if events is not None:
+                events[2].record(timing_stream)
+                monitor.round_events.append(events)
             if monitor.profile.stack:
                 monitor.profile.end()
             monitor.report(round_index, stats, final=round_index == stop_round)
@@ -1653,11 +1721,16 @@ def train_fastdsac(args, logger=None):
     seed = train_config["seed"]
     if seed is None:
         seed = state["model"]["fastdsac_args"]["seed"] if state is not None else time.time_ns()
+    use_cuda = is_cuda_device(device)
+    cpus_bound = use_cuda and bind_process_to_gpu_numa_node(torch.device(device).index or 0)
     torch.manual_seed(seed)
-    vecenv = load_env(args)
+    vecenv = load_env(args, pin_workers=cpus_bound)
     monitor = None
     model_path = None
     try:
+        if use_cuda and hasattr(vecenv, "pin_observations"):
+            with torch.cuda.device(device):
+                vecenv.pin_observations()
         collector = FastDSACCollector(vecenv, device)
         defaults = BaseArgs()
         fastdsac_config = args["fastdsac"]
@@ -1672,9 +1745,10 @@ def train_fastdsac(args, logger=None):
             **overrides,
             num_envs=vecenv.num_agents,
             seed=seed,
-            cuda=is_cuda_device(device),
+            cuda=use_cuda,
             amp=train_config["precision"] == "bfloat16",
             compile=train_config["compile"],
+            compile_mode=train_config["compile_mode"],
             obs_normalization=False,
             use_grad_norm_clipping=True,
             max_grad_norm=train_config["max_grad_norm"],

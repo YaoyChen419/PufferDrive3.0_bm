@@ -460,6 +460,51 @@ class FastDSACIndependentCritic(nn.Module):
         return self.qnet1.policy_values(observations, actions), self.qnet2.policy_values(observations, actions)
 
 
+def fastdsac_matmul_flops(actor, critic, target_critic):
+    def backbone_flops(backbone):
+        forward = backward = 0
+        for name, layer in backbone.named_modules():
+            if not isinstance(layer, nn.Linear):
+                continue
+            encoder_name = name.partition(".")[0]
+            slots = getattr(backbone, SLOT_COUNT_ATTRIBUTE_BY_ENCODER[encoder_name]) \
+                if encoder_name in SLOT_COUNT_ATTRIBUTE_BY_ENCODER else 1
+            flops = opengigaflow.pytorch.FLOPS_PER_MULTIPLY_ADD * slots * layer.in_features * layer.out_features
+            forward += flops
+            backward += flops if encoder_name.endswith("_encoder") and name.endswith(".0") else 2 * flops
+        return forward, backward
+
+    def head_flops(head):
+        return opengigaflow.pytorch.FLOPS_PER_MULTIPLY_ADD * sum(
+            layer.in_features * layer.out_features for layer in head.modules() if isinstance(layer, nn.Linear)
+        )
+
+    def critic_flops(model):
+        branches = (model.qnet1, model.qnet2) if isinstance(model, FastDSACIndependentCritic) else (model,)
+        forward = backward = action_backward = 0
+        for branch in branches:
+            backbone_forward, backbone_backward = backbone_flops(branch.backbone)
+            head_forward = head_flops(branch.head)
+            q_heads = (branch.head.qnet1, branch.head.qnet2) if hasattr(branch.head, "qnet1") else (branch.head,)
+            forward += backbone_forward + head_forward
+            backward += backbone_backward + 2 * head_forward
+            action_backward += head_forward - sum(head_flops(q_head.std) for q_head in q_heads)
+        return forward, backward, action_backward
+
+    actor_backbone_forward, actor_backbone_backward = backbone_flops(actor.backbone)
+    actor_head_forward = head_flops(actor.head)
+    actor_forward = actor_backbone_forward + actor_head_forward
+    actor_backward = actor_backbone_backward + 2 * actor_head_forward
+    critic_forward, critic_backward, action_backward = critic_flops(critic)
+    target_forward, _, _ = critic_flops(target_critic)
+
+    return (
+        actor_forward,
+        actor_forward + target_forward + critic_forward + critic_backward,
+        actor_forward + actor_backward + critic_forward + action_backward,
+    )
+
+
 def build_fastdsac_backbone(env, policy_config, device):
     encoder_keys = (
         "ego_input_size", "partner_input_size", "lane_input_size", "boundary_input_size",
