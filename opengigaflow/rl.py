@@ -1536,22 +1536,24 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
     }
     current_score = monitor.last_stats.get("score", -float("inf"))
     new_best = current_score > monitor.best_score
-    state = {
-        "best_score": current_score if new_best else monitor.best_score,
-        "fastdsac_state_version": FASTDSAC_TRAINER_STATE_VERSION,
-        "collection_round": collection_round,
-        "model": model,
-        "optimizers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_OPTIMIZERS},
-        "schedulers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_SCHEDULERS},
-        "scaler": learner.scaler.state_dict(),
-        "meanstd": {name: learner.meanstd.get(name) for name in ("mean_std1", "mean_std2")},
-        "replay": replay.checkpoint_state(),
-        "rng_state": capture_rng_state(),
-    }
     model_path = os.path.join(models_dir, "fastdsac_model.pt")
-    state_path = os.path.join(run_dir, "trainer_state.pt")
     torch.save(model, model_path + ".tmp")
-    torch.save(state, state_path + ".tmp")
+    save_trainer_state = args["fastdsac"]["checkpoint_format"] == "full"
+    if save_trainer_state:
+        state_path = os.path.join(run_dir, "trainer_state.pt")
+        state = {
+            "best_score": current_score if new_best else monitor.best_score,
+            "fastdsac_state_version": FASTDSAC_TRAINER_STATE_VERSION,
+            "collection_round": collection_round,
+            "model": model,
+            "optimizers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_OPTIMIZERS},
+            "schedulers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_SCHEDULERS},
+            "scaler": learner.scaler.state_dict(),
+            "meanstd": {name: learner.meanstd.get(name) for name in ("mean_std1", "mean_std2")},
+            "replay": replay.checkpoint_state(),
+            "rng_state": capture_rng_state(),
+        }
+        torch.save(state, state_path + ".tmp")
     if new_best:
         best_path = os.path.join(run_dir, FASTDSAC_BEST_MODEL_PATH)
         os.makedirs(os.path.dirname(best_path), exist_ok=True)
@@ -1559,7 +1561,8 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
         os.replace(best_path + ".tmp", best_path)
         monitor.best_score = current_score
         print(f"New best FastDSAC model saved at round {collection_round} with score {current_score:.4f}")
-    os.replace(state_path + ".tmp", state_path)
+    if save_trainer_state:
+        os.replace(state_path + ".tmp", state_path)
     os.replace(model_path + ".tmp", model_path)
     return model_path
 

@@ -420,9 +420,15 @@ class FastDSACPERConfig:
     epsilon: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1e-6)
 
 
+class FastDSACCheckpointFormat(Enum):
+    full = "full"
+    weights = "weights"
+
+
 @dataclass
 class FastDSACConfig:
     enabled: bool = False
+    checkpoint_format: FastDSACCheckpointFormat = FastDSACCheckpointFormat.full
     total_timesteps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
     batch_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
     buffer_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)

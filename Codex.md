@@ -114,6 +114,7 @@ Actor、Q1 和 Q2 分别构造一套 3.0 DriveBackbone，各自接原始 FastDSA
 
 ## FastDSAC 定期保存与续训
 
+- fastdsac.checkpoint_format 默认 full，可设为 weights 跳过 trainer_state.pt 和回放序列化，保留评估权重及最佳模型。该模式产物用于评估，续训需要已有的完整存档。
 - train.checkpoint_interval 按完整采集轮次计算。每到间隔和本次训练结束保存 trainer_state.pt 与 models/fastdsac_model.pt，保留最新版本。本次退出时同步生成运行目录下的 fastdsac_model.pt，评估入口沿用原路径。
 - 同一 train.data_dir 重新启动会自动恢复，也可用 train.resume_state_path 指定存档。续训沿用存档的环境、网络、回放和总轮数。本次只跑若干轮时，用 train.stop_after_epochs 限制本次运行。
 - trainer_state.pt 保存模型和目标网络、三个优化器及调度器、梯度缩放器、Q 标准差统计、回放内容及位置、训练计数和 RNG 状态。存档写完再替换旧文件。回放随完整训练状态存盘，写入时需要为新旧两份训练状态预留空间。
@@ -157,3 +158,4 @@ Actor、Q1 和 Q2 分别构造一套 3.0 DriveBackbone，各自接原始 FastDSA
 | 2026-12-01 | opengigaflow/rl.py、Codex.md | FastDSAC 按 PPO 的训练采集 score 保存最佳评估权重，保留一个 best 模型。续训继承最佳分数，跨目录恢复时继承已有权重。 | RTX 4060 真实 Drive 短跑，使用固定的日志输入验证缺分、持平、回落和刷新。第 8 轮首次保存，第 12、13 轮未替换，第 14 轮刷新。核对统一评估配置可识别最佳权重，临时产物已清理。 |
 | 2026-12-01 | opengigaflow/fast_dsac.py、rl.py、FastDSAC 配置 | 增加默认关闭的槽内 PER 与 Critic 损失加权。三支共用优先批，复用 Critic 前向的双 Q 残差更新优先级。保存并恢复回放优先级和 beta 进度。 | CPU 核对抽样概率、权重和重复索引回写。固定 Critic 参数后，对照确认权重仅改变 Critic 损失，网络前向次数一致。RTX 4060 上真实 Drive 通过均匀回放、PER 与续训，续训累计 896 agent-step、6 次 Critic 更新。默认编译路径完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新。临时训练产物已清理。 |
 | 2026-12-01 | opengigaflow/rl.py、opengigaflow/fast_dsac.py、opengigaflow/ocean/torch.py | FastDSAC 接入平台 compile_mode、GPU NUMA 绑核、收包线程亲和性及观测内存锁页。以实际学习批次计算 Actor、双 Q 和目标 Q 的矩阵乘法量，沿用 PPO 的 BF16 GPU 峰值口径记录 MFU、MFU_rollout、MFU_train。保留两种算法原有的 FP32 矩阵乘精度设置。 | RTX 4060 真实 Drive 测到锁页注册、default 编译和三项 MFU，完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新。本机 WSL 未报告 GPU NUMA 节点，核对后端绑核接口和回退分支。临时产物已清理。 |
+| 2026-12-01 | FastDSAC 配置、opengigaflow/rl.py、Codex.md | 增加权重存档模式，保留默认完整存档。 | 核对 Hydra 配置、普通和最佳评估权重加载，验证权重模式跳过回放读取与续训文件写入。 |

@@ -393,6 +393,7 @@ eval:
 
 fastdsac:
   enabled: false
+  checkpoint_format: full
   total_timesteps: null
   batch_size: null
   buffer_size: null
