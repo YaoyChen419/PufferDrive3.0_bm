@@ -76,7 +76,7 @@ from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME  # noqa: E402
 # assumes the op was built with its CUDA kernel whenever torch finds a CUDA / HIP toolkit at import (as setup.py does)
 ADVANTAGE_CUDA = bool(CUDA_HOME or ROCM_HOME)
 TRAINER_STATE_VERSION = 2
-FASTDSAC_TRAINER_STATE_VERSION = 1
+FASTDSAC_TRAINER_STATE_VERSION = 2
 HIDDEN_DASHBOARD_METRICS = {
     "comfort_score",
     "driving_direction_score",
@@ -1398,16 +1398,16 @@ class FastDSACCollector:
         if actions.shape != expected_shape:
             raise opengigaflow.APIUsageError(f"FastDSAC action shape {tuple(actions.shape)} must be {expected_shape}")
 
+        policy_actions = actions.detach().float()
         sent_actions = opengigaflow.pytorch.clip_continuous_actions(
-            actions.detach().float().cpu().numpy(), self.action_space
+            policy_actions.cpu().numpy(), self.action_space
         )
         self.vecenv.send(sent_actions)
 
         valid_ids = self.agent_ids[self.action_masks]
         self.previous_observations[valid_ids] = self.observations[self.action_masks]
-        self.previous_actions[valid_ids] = torch.as_tensor(
-            sent_actions[self.action_masks], dtype=torch.float32, device=self.device
-        )
+        # Replay and both Q paths use the proposal; Drive receives the bounded control.
+        self.previous_actions[valid_ids] = policy_actions[self.action_masks]
         self.pending[self.agent_ids] = self.action_masks
 
 
@@ -1749,7 +1749,13 @@ def train_fastdsac(args, logger=None):
     state = None
     if resume_path:
         state = torch.load(resume_path, map_location="cpu", weights_only=False, mmap=True)
-        if not isinstance(state, dict) or state.get("fastdsac_state_version") != FASTDSAC_TRAINER_STATE_VERSION:
+        state_version = state.get("fastdsac_state_version") if isinstance(state, dict) else None
+        if state_version == 1:
+            raise opengigaflow.APIUsageError(
+                "This FastDSAC trainer state stores clipped replay actions. "
+                "Start a new run with a fresh replay buffer for policy actions."
+            )
+        if state_version != FASTDSAC_TRAINER_STATE_VERSION:
             raise opengigaflow.APIUsageError(f"Not a supported FastDSAC trainer state: {resume_path}")
 
     device = torch_device(train_config["device"])

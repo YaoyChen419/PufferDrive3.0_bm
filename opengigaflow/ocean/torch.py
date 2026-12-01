@@ -560,8 +560,4 @@ def build_fastdsac_drive(env, policy_config, args, device):
         return FastDSACIndependentCritic(*branches)
 
     # critic_factory = independent_critic_factory
-    action_space = env.single_action_space
-    return build_fastdsac(
-        args, n_obs, n_act, device, actor_factory=actor_factory, critic_factory=critic_factory,
-        action_bounds=(action_space.low, action_space.high),
-    )
+    return build_fastdsac(args, n_obs, n_act, device, actor_factory=actor_factory, critic_factory=critic_factory)

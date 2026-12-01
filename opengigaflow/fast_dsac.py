@@ -988,13 +988,8 @@ def build_fastdsac(
     actor_factory: Callable[[], FastDSACActor],
     critic_factory: Callable[[], FastDSACCritic],
     n_critic_obs=None,
-    action_bounds=None,
 ):
     device = torch.device(device)
-    if action_bounds is not None:
-        action_low, action_high = (
-            torch.as_tensor(bound, device=device, dtype=torch.float32) for bound in action_bounds
-        )
     torch.set_float32_matmul_precision("high")
     envs = SimpleNamespace(asymmetric_obs=n_critic_obs is not None)
     if n_critic_obs is None:
@@ -1123,8 +1118,6 @@ def build_fastdsac(
                 next_state_actions, next_log_prob = actor(
                     next_observations, clip=policy_noise
                 )
-                if action_bounds is not None:
-                    next_state_actions = next_state_actions.float().clamp(action_low, action_high)
             with torch.no_grad():
                 (qf1_target_next_value, qf1_target_next_std), (
                     qf2_target_next_value,
@@ -1233,9 +1226,6 @@ def build_fastdsac(
                 else data["observations"]
             )
             new_actions, new_log_prob = actor(data["observations"])
-            # Q is defined on executed controls; entropy still belongs to the Gaussian proposal.
-            if action_bounds is not None:
-                new_actions = new_actions.float().clamp(action_low, action_high)
             (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, new_actions)
             if args.use_cdq:
                 qf_value = torch.minimum(qf1_value, qf2_value)
