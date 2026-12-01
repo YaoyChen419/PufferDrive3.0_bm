@@ -405,12 +405,12 @@ class FastDSACDriveActor(nn.Module):
     def forward(self, observations, *, clip=None):
         return self.forward_features(self.backbone(observations), clip=clip)
 
-    def get_actions(self, observations, is_deterministic=False):
+    def get_actions(self, observations, is_deterministic=False, *, return_log_prob=True):
         features = self.backbone(observations)
         if self.fp32_heads:
             with torch.autocast(device_type=features.device.type, enabled=False):
-                return self.head.get_actions(features.float(), is_deterministic)
-        return self.head.get_actions(features, is_deterministic)
+                return self.head.get_actions(features.float(), is_deterministic, return_log_prob=return_log_prob)
+        return self.head.get_actions(features, is_deterministic, return_log_prob=return_log_prob)
 
     def forward_eval(self, observations):
         features = self.backbone(observations)
@@ -560,4 +560,8 @@ def build_fastdsac_drive(env, policy_config, args, device):
         return FastDSACIndependentCritic(*branches)
 
     # critic_factory = independent_critic_factory
-    return build_fastdsac(args, n_obs, n_act, device, actor_factory=actor_factory, critic_factory=critic_factory)
+    action_space = env.single_action_space
+    return build_fastdsac(
+        args, n_obs, n_act, device, actor_factory=actor_factory, critic_factory=critic_factory,
+        action_bounds=(action_space.low, action_space.high),
+    )

@@ -282,7 +282,7 @@ train:
   vf_clip_coef: null
   max_grad_norm: 0.5
   separate_grad_clip: true
-  normalize_rewards: false
+  normalize_rewards: true
   ent_coef: 0.01
   # Linearly anneal ent_coef to ent_coef_final over the last (1 - start_frac) of training
   ent_coef_anneal: false
@@ -394,7 +394,8 @@ eval:
 fastdsac:
   enabled: false
   checkpoint_format: full
-  # Target in agent-steps, rounded up to a full collection round. Null uses the learner default.
+  # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
+  # Resume uses the saved budget. The learner rounds up to a full collection round.
   total_timesteps: null
   batch_size: null
   buffer_size: null

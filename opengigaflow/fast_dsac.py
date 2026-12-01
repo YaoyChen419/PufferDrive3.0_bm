@@ -24,18 +24,16 @@ class GaussDistribution:
             base_distribution=Normal(self.mean, self.std), reinterpreted_batch_ndims=1
         )
         self.device = device
-        self.act_high_lim = torch.tensor([1.0]).to(device)
-        self.act_low_lim = torch.tensor([-1.0]).to(device)
 
     def sample(self):
         action = self.gauss_distribution.sample()
         log_prob = self.gauss_distribution.log_prob(action)
         return (action, log_prob)
 
-    def rsample(self):
+    def rsample(self, *, return_log_prob=True):
         action = self.gauss_distribution.rsample()
-        log_prob = self.gauss_distribution.log_prob(action)
-        return (action, log_prob)
+        log_prob = self.gauss_distribution.log_prob(action) if return_log_prob else None
+        return action, log_prob
 
     def rsample_target(self, clip):
         clip = torch.tensor([clip], dtype=torch.float32).to(self.device)
@@ -57,7 +55,7 @@ class GaussDistribution:
         return self.gauss_distribution.entropy()
 
     def mode(self):
-        return torch.clamp(self.mean, self.act_low_lim, self.act_high_lim)
+        return self.mean.clamp(-1.0, 1.0)
 
     def kl_divergence(self, other: "GaussDistribution") -> torch.Tensor:
         return torch.distributions.kl.kl_divergence(
@@ -223,12 +221,11 @@ class Actor(nn.Module):
             return actions, dist.log_prob(actions)
         return dist.rsample()
 
-    def get_actions(self, obs, is_deterministic=False):
+    def get_actions(self, obs, is_deterministic=False, *, return_log_prob=True):
         mu, std = self.distribution_parameters(obs)
-        dist = GaussDistribution(mu, std, self.device)
         if is_deterministic:
             return mu, None
-        return dist.rsample()
+        return GaussDistribution(mu, std, self.device).rsample(return_log_prob=return_log_prob)
 
 
 class FastDSACActor(Protocol):
@@ -237,7 +234,7 @@ class FastDSACActor(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
     def get_actions(
-        self, observations: torch.Tensor, is_deterministic: bool = False,
+        self, observations: torch.Tensor, is_deterministic: bool = False, *, return_log_prob: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]: ...
 
     def parameters(self): ...
@@ -784,7 +781,6 @@ class FastDSACReplay(SimpleReplayBuffer):
                     "rewards": self.rewards[ids, positions].flatten(),
                     "dones": dones,
                     "truncations": self.truncations[ids, positions].flatten(),
-                    "effective_n_steps": torch.ones_like(dones),
                 },
             },
             batch_size=[dones.numel()],
@@ -992,8 +988,13 @@ def build_fastdsac(
     actor_factory: Callable[[], FastDSACActor],
     critic_factory: Callable[[], FastDSACCritic],
     n_critic_obs=None,
+    action_bounds=None,
 ):
     device = torch.device(device)
+    if action_bounds is not None:
+        action_low, action_high = (
+            torch.as_tensor(bound, device=device, dtype=torch.float32) for bound in action_bounds
+        )
     torch.set_float32_matmul_precision("high")
     envs = SimpleNamespace(asymmetric_obs=n_critic_obs is not None)
     if n_critic_obs is None:
@@ -1065,6 +1066,7 @@ def build_fastdsac(
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
     policy_noise = args.policy_noise
+    one_step_discount = torch.as_tensor(args.gamma, device=device, dtype=torch.float32)
 
     def q_evaluate(mean, std):
         normal = Normal(torch.zeros_like(mean), torch.ones_like(std))
@@ -1074,19 +1076,10 @@ def build_fastdsac(
         return (mean, std, q_value)
 
 
-    def compute_target_q(
-        r, done, bootstrap, discount, q, q_std, q_next, q_next_sample, next_log_prob
-    ):
-        done = done.float()
-        alpha = log_alpha.exp().detach()
-        target_q = r + bootstrap * discount * (q_next - alpha * next_log_prob)
-        target_q_sample = r + bootstrap * discount * (
-            q_next_sample - alpha * next_log_prob
-        )
+    def bound_target_q(target_q_sample, q, q_std):
         td_bound = 3 * q_std
         difference = torch.clamp(target_q_sample - q, -td_bound, td_bound)
-        target_q_bound = q + difference
-        return (target_q.detach(), target_q_bound.detach())
+        return q + difference
 
 
     @torch.no_grad()
@@ -1104,7 +1097,7 @@ def build_fastdsac(
         return prev.mul_(1 - tau).add_(tau * cur)
 
 
-    def update_main(data, meanstd, logs_dict):
+    def update_main(data, oldmean_std1, oldmean_std2):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -1124,11 +1117,14 @@ def build_fastdsac(
                 bootstrap = (~dones).float()
             else:
                 bootstrap = (truncations | ~dones).float()
-            discount = args.gamma ** data["next"]["effective_n_steps"]
+            effective_n_steps = data["next"].get("effective_n_steps")
+            discount = one_step_discount if effective_n_steps is None else args.gamma ** effective_n_steps
             with torch.no_grad():
                 next_state_actions, next_log_prob = actor(
                     next_observations, clip=policy_noise
                 )
+                if action_bounds is not None:
+                    next_state_actions = next_state_actions.float().clamp(action_low, action_high)
             with torch.no_grad():
                 (qf1_target_next_value, qf1_target_next_std), (
                     qf2_target_next_value,
@@ -1163,67 +1159,22 @@ def build_fastdsac(
             (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, actions)
             with torch.no_grad():
                 tau_b = 0.005
-                oldmean_std1 = meanstd["mean_std1"]
-                oldmean_std2 = meanstd["mean_std2"]
                 mean_std1 = ema_update_tensor(
                     oldmean_std1, qf1_std, tau_b, qf1_std.device, qf1_std.dtype
                 )
                 mean_std2 = ema_update_tensor(
                     oldmean_std2, qf2_std, tau_b, qf2_std.device, qf2_std.dtype
                 )
-                meanstd["mean_std1"] = mean_std1.detach()
-                meanstd["mean_std2"] = mean_std2.detach()
-                if args.use_cdq:
-                    target_q1, target_q1_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf1.detach(),
-                        mean_std1.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
-                    target_q2, target_q2_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf2.detach(),
-                        mean_std2.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
-                else:
-                    target_q1, target_q1_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf1.detach(),
-                        mean_std1.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
-                    target_q2, target_q2_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf2.detach(),
-                        mean_std2.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
+                alpha = log_alpha.exp().detach()
+                target_q = rewards + bootstrap * discount * (qf_target_next_value - alpha * next_log_prob)
+                target_q_sample = rewards + bootstrap * discount * (qf_target_next_value_sample - alpha * next_log_prob)
+                target_q1_bound = bound_target_q(target_q_sample, qf1, mean_std1)
+                target_q2_bound = bound_target_q(target_q_sample, qf2, mean_std2)
                 qf1_std_detach = torch.clamp(qf1_std, min=0.0).detach()
                 qf2_std_detach = torch.clamp(qf2_std, min=0.0).detach()
                 bias = args.bias
-            td1 = (target_q1 - qf1).detach()
-            td2 = (target_q2 - qf2).detach()
+            td1 = (target_q - qf1).detach()
+            td2 = (target_q - qf2).detach()
             qf1_terms = (
                 -td1
                 / (torch.pow(qf1_std_detach, 2) + bias)
@@ -1241,10 +1192,11 @@ def build_fastdsac(
                 * qf2_std
             )
             per_weights = data.get("per_weights", None)
+            per_td_errors = None
             if per_weights is not None:
                 qf1_terms = qf1_terms * per_weights
                 qf2_terms = qf2_terms * per_weights
-                logs_dict["_per_td_errors"] = (td1.float().abs() + td2.float().abs()) * 0.5
+                per_td_errors = (td1.float().abs() + td2.float().abs()) * 0.5
             qf1_loss = (torch.pow(mean_std1, 2) + bias) * qf1_terms.mean()
             qf2_loss = (torch.pow(mean_std2, 2) + bias) * qf2_terms.mean()
             qf_loss = qf1_loss + qf2_loss
@@ -1260,17 +1212,18 @@ def build_fastdsac(
             critic_grad_norm = torch.tensor(0.0, device=device)
         scaler.step(q_optimizer)
         scaler.update()
-        logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
-        logs_dict["qf_loss"] = qf_loss.detach()
-        logs_dict["qf_max"] = qf1_target_next_value.max().detach()
-        logs_dict["qf_min"] = qf1_target_next_value.min().detach()
-        logs_dict["qf"] = qf1_target_next_value.mean().detach()
-        logs_dict["mean_std1"] = mean_std1.detach()
-        logs_dict["mean_std2"] = mean_std2.detach()
-        return logs_dict
+        return {
+            "critic_grad_norm": critic_grad_norm.detach(),
+            "qf_loss": qf_loss.detach(),
+            "qf_max": qf1_target_next_value.max().detach(),
+            "qf_min": qf1_target_next_value.min().detach(),
+            "qf": qf1_target_next_value.mean().detach(),
+            "mean_std1": mean_std1.detach(),
+            "mean_std2": mean_std2.detach(),
+        }, per_td_errors
 
 
-    def update_pol(data, logs_dict):
+    def update_pol(data):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -1280,6 +1233,9 @@ def build_fastdsac(
                 else data["observations"]
             )
             new_actions, new_log_prob = actor(data["observations"])
+            # Q is defined on executed controls; entropy still belongs to the Gaussian proposal.
+            if action_bounds is not None:
+                new_actions = new_actions.float().clamp(action_low, action_high)
             (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, new_actions)
             if args.use_cdq:
                 qf_value = torch.minimum(qf1_value, qf2_value)
@@ -1311,12 +1267,13 @@ def build_fastdsac(
         scaler.step(actor_optimizer)
         scaler.step(alpha_optimizer)
         scaler.update()
-        logs_dict["actor_grad_norm"] = actor_grad_norm.detach()
-        logs_dict["actor_loss"] = actor_loss.detach()
-        logs_dict["entropy"] = entropy.detach()
-        logs_dict["alpha_grad_norm"] = alpha_grad_norm.detach()
-        logs_dict["alpha_loss"] = alpha_loss.detach()
-        return logs_dict
+        return {
+            "actor_grad_norm": actor_grad_norm.detach(),
+            "actor_loss": actor_loss.detach(),
+            "entropy": entropy.detach(),
+            "alpha_grad_norm": alpha_grad_norm.detach(),
+            "alpha_loss": alpha_loss.detach(),
+        }
 
 
     @torch.no_grad()
@@ -1367,11 +1324,14 @@ def build_fastdsac(
             )
         raw_rewards = data["next"]["rewards"]
         data["next"]["rewards"] = normalize_reward(raw_rewards)
-        logs_dict = update_main(data, meanstd, logs_dict)
+        critic_logs, per_td_errors = update_main(data, meanstd["mean_std1"], meanstd["mean_std2"])
+        meanstd["mean_std1"] = critic_logs["mean_std1"]
+        meanstd["mean_std2"] = critic_logs["mean_std2"]
+        logs_dict.update(critic_logs)
         if priority_feedback is not None:
-            priority_feedback(data, logs_dict.pop("_per_td_errors"))
+            priority_feedback(data, per_td_errors)
         if actor_update_due(global_step, update_index):
-            logs_dict = update_pol(data, logs_dict)
+            logs_dict.update(update_pol(data))
         soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 

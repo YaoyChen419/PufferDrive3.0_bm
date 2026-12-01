@@ -149,6 +149,10 @@ def accumulate_training_infos(metric_sums, infos):
             opengigaflow.utils.accumulate_environment_metric(metric_sums, key, value, weight)
 
 
+def normalize_training_rewards(rewards):
+    return torch.sign(rewards) * torch.log1p(torch.abs(rewards))
+
+
 class TrainingDashboard:
     progress_label = "Epoch"
     performance_rows = (
@@ -493,7 +497,7 @@ class PPOTrainer(TrainingDashboard):
                     logits, env_continuous=True, policy=self.uncompiled_policy
                 )
                 if config["normalize_rewards"]:
-                    r = torch.sign(r) * torch.log1p(torch.abs(r))
+                    r = normalize_training_rewards(r)
 
             profile("eval_copy", epoch)
             with torch.no_grad():
@@ -1411,13 +1415,22 @@ def send_fastdsac_actions(collector, learner, observations):
     with torch.no_grad(), torch.amp.autocast(
         device_type=learner.amp_device_type, dtype=learner.amp_dtype, enabled=learner.amp_enabled
     ):
-        actions, _ = learner.policy(learner.normalize_obs(observations))
+        actions, _ = learner.policy(learner.normalize_obs(observations), return_log_prob=False)
     collector.send(actions)
 
 
 class FastDSACMonitor(TrainingDashboard):
     progress_label = "Round"
-    performance_rows = (("Collect", "eval"), ("Train", "train"))
+    performance_rows = (
+        ("Collect", "eval"),
+        ("  Receive", "eval_receive"),
+        ("  Replay", "eval_replay"),
+        ("  Act/send", "eval_action"),
+        ("Train", "train"),
+        ("  Sample", "train_sample"),
+        ("  Update", "train_update"),
+        ("  Misc", "train_misc"),
+    )
 
     def __init__(self, args, collector, learner, logger):
         self.config = dict(
@@ -1622,7 +1635,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     args = learner.args
     if args.num_steps != 1 or learner.asymmetric_obs or learner.update_stats is not None:
         raise opengigaflow.APIUsageError(
-            "FastDSAC Drive collection requires symmetric observations, one-step TD and disabled reward normalization"
+            "FastDSAC Drive collection requires symmetric observations, one-step TD and disabled running reward normalization"
         )
 
     num_agents = collector.vecenv.num_agents
@@ -1636,13 +1649,16 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     vecenv = collector.vecenv
     collect_affinity = hasattr(vecenv, "bind_driver_thread")
     timing_stream = torch.cuda.current_stream(collector.device) if monitor.peak_flops_per_second is not None else None
-    collector.reset(config["vec"]["seed"])
+    collector.reset(config["train"]["seed"])
+    profile = monitor.profile
+    normalize_rewards = config["train"]["normalize_rewards"]
     for round_index in range(start_round, stop_round + 1):
         if collector.device.type == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
 
+        global_step = round_index - 1
         if round_index > start_round:
-            monitor.profile("eval", round_index - 1)
+            profile("eval", global_step)
         events = None
         if timing_stream is not None and round_index > start_round:
             events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(3))
@@ -1650,12 +1666,18 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
         if collect_affinity:
             vecenv.bind_driver_thread()
         try:
-            for _ in range(groups):
+            for group_index in range(groups):
+                if round_index > start_round:
+                    profile("eval_receive", global_step, nest=group_index == 0)
                 observations, ids, transitions, infos = collector.receive()
+                if round_index > start_round:
+                    profile("eval_replay", global_step)
                 accumulate_training_infos(monitor.env_metric_sums, infos)
                 if ids.size:
                     replay.extend(ids, transitions)
                     stats["valid_transitions"] += ids.size
+                if round_index > start_round:
+                    profile("eval_action", global_step)
                 send_fastdsac_actions(collector, learner, observations)
         finally:
             if collect_affinity:
@@ -1664,20 +1686,25 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
         if round_index > start_round:
             if events is not None:
                 events[1].record(timing_stream)
-            global_step = round_index - 1
-            monitor.profile("train", global_step)
+            if profile.stack:
+                profile.end()
+            profile("train", global_step)
             stats["agent_steps"] += num_agents
             if global_step > args.learning_starts and stats["valid_transitions"]:
                 logs = None
                 if priority_feedback is not None:
                     stats["per_beta"] = per["beta0"] + (1.0 - per["beta0"]) * round_index / args.total_rounds
                 for update_index in range(args.num_updates):
+                    profile("train_sample", global_step, nest=update_index == 0)
                     if priority_feedback is None:
                         batch = replay.sample(samples_per_agent)
                     else:
                         batch = replay.sample(samples_per_agent, stats["per_beta"])
+                    if normalize_rewards:
+                        batch["next", "rewards"] = normalize_training_rewards(batch["next", "rewards"])
                     batch_count = batch.batch_size[0]
                     stats["sampled_transitions"] += batch_count
+                    profile("train_update", global_step)
                     logs = learner.update(batch, global_step, update_index, logs, priority_feedback=priority_feedback)
                     del batch
                     stats["updates"] += 1
@@ -1687,12 +1714,13 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                             flops_per_transition += monitor.actor_flops_per_transition
                         monitor.update_flops += batch_count * flops_per_transition
                 stats["losses"] = logs
+                profile("train_misc", global_step)
             learner.step_schedulers()
             if events is not None:
                 events[2].record(timing_stream)
                 monitor.round_events.append(events)
-            if monitor.profile.stack:
-                monitor.profile.end()
+            if profile.stack:
+                profile.end()
             monitor.report(round_index, stats, final=round_index == stop_round)
             if round_index < stop_round and round_index % config["train"]["checkpoint_interval"] == 0:
                 save_fastdsac_checkpoint(config, learner, replay, round_index, stats, monitor)
@@ -1727,11 +1755,12 @@ def train_fastdsac(args, logger=None):
     device = torch_device(train_config["device"])
     seed = train_config["seed"]
     if seed is None:
-        seed = state["model"]["fastdsac_args"]["seed"] if state is not None else time.time_ns()
+        seed = state["model"]["fastdsac_args"]["seed"] if state is not None else time.time_ns() & 0xFFFFFFFF
+    torch_seed, env_seed = derive_rank_seeds(args["vec"]["seed"], seed, 1, 0)
     use_cuda = is_cuda_device(device)
     cpus_bound = use_cuda and bind_process_to_gpu_numa_node(torch.device(device).index or 0)
-    torch.manual_seed(seed)
-    vecenv = load_env(args, pin_workers=cpus_bound)
+    torch.manual_seed(torch_seed)
+    vecenv = load_env(args, seed=env_seed, pin_workers=cpus_bound)
     monitor = None
     model_path = None
     try:
@@ -1746,7 +1775,7 @@ def train_fastdsac(args, logger=None):
         target_agent_steps = fastdsac_config["total_timesteps"]
         if target_agent_steps is None:
             if saved_args is None:
-                target_agent_steps = defaults.total_rounds * vecenv.num_agents
+                target_agent_steps = train_config["total_timesteps"]
             elif "total_rounds" in state["model"]["fastdsac_args"]:
                 target_agent_steps = state["model"]["config"]["fastdsac"]["total_timesteps"]
             else:
