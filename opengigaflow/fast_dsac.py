@@ -96,14 +96,15 @@ class GaussianQNetwork(nn.Module):
         self.v_min = v_min
         self.v_max = v_max
 
-    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        x = torch.cat([obs, actions], 1)
-        x = self.net(x)
-        mu = self.mu(x)
-        mu = torch.clamp(mu, self.v_min, self.v_max)
-        std = self.std(x)
-        std = torch.nn.functional.softplus(std)
-        return (mu.squeeze(-1), std.squeeze(-1))
+    def forward(
+        self, obs: torch.Tensor, actions: torch.Tensor, *, mean_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        x = self.net(torch.cat([obs, actions], 1))
+        mean = torch.clamp(self.mu(x), self.v_min, self.v_max).squeeze(-1)
+        if mean_only:
+            return mean, None
+        std = torch.nn.functional.softplus(self.std(x))
+        return mean, std.squeeze(-1)
 
 
 class Critic(nn.Module):
@@ -136,8 +137,8 @@ class Critic(nn.Module):
         )
         self.device = device
 
-    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return (self.qnet1(obs, actions), self.qnet2(obs, actions))
+    def forward(self, obs: torch.Tensor, actions: torch.Tensor, *, mean_only: bool = False):
+        return self.qnet1(obs, actions, mean_only=mean_only), self.qnet2(obs, actions, mean_only=mean_only)
 
 
 class Actor(nn.Module):
@@ -324,6 +325,8 @@ class SimpleReplayBuffer(nn.Module):
         n_steps: int = 1,
         gamma: float = 0.99,
         device=None,
+        *,
+        observation_dtype: torch.dtype = torch.float32,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
@@ -349,7 +352,7 @@ class SimpleReplayBuffer(nn.Module):
         self.device = device
 
         self.observations = torch.zeros(
-            (n_env, buffer_size, n_obs), device=device, dtype=torch.float
+            (n_env, buffer_size, n_obs), device=device, dtype=observation_dtype
         )
         self.actions = torch.zeros(
             (n_env, buffer_size, n_act), device=device, dtype=torch.float
@@ -362,7 +365,7 @@ class SimpleReplayBuffer(nn.Module):
             (n_env, buffer_size), device=device, dtype=torch.long
         )
         self.next_observations = torch.zeros(
-            (n_env, buffer_size, n_obs), device=device, dtype=torch.float
+            (n_env, buffer_size, n_obs), device=device, dtype=observation_dtype
         )
         if asymmetric_obs:
             if self.playground_mode:
@@ -707,8 +710,10 @@ class FastDSACReplay(SimpleReplayBuffer):
         "next_observations", "write_positions", "valid_counts",
     )
 
-    def __init__(self, n_env, buffer_size, n_obs, n_act, device):
-        super().__init__(n_env, buffer_size, n_obs, n_act, n_obs, device=device)
+    def __init__(self, n_env, buffer_size, n_obs, n_act, device, *, observation_dtype=torch.float32):
+        super().__init__(
+            n_env, buffer_size, n_obs, n_act, n_obs, device=device, observation_dtype=observation_dtype
+        )
         self.write_positions = torch.zeros(n_env, dtype=torch.long, device=device)
         self.valid_counts = torch.zeros(n_env, dtype=torch.long, device=device)
 
@@ -724,9 +729,9 @@ class FastDSACReplay(SimpleReplayBuffer):
         ids = torch.as_tensor(agent_ids, device=self.device)
         positions = self.write_positions[ids]
         successor = transitions["next"]
-        self.observations[ids, positions] = transitions["observations"]
+        self.observations[ids, positions] = transitions["observations"].to(self.observations.dtype)
         self.actions[ids, positions] = transitions["actions"]
-        self.next_observations[ids, positions] = successor["observations"]
+        self.next_observations[ids, positions] = successor["observations"].to(self.next_observations.dtype)
         self.rewards[ids, positions] = successor["rewards"]
         self.dones[ids, positions] = successor["dones"]
         self.truncations[ids, positions] = successor["truncations"]
@@ -746,10 +751,10 @@ class FastDSACReplay(SimpleReplayBuffer):
         dones = self.dones[ids, positions].flatten()
         return TensorDict(
             {
-                "observations": self.observations[ids, positions].flatten(0, 1),
+                "observations": self.observations[ids, positions].flatten(0, 1).float(),
                 "actions": self.actions[ids, positions].flatten(0, 1),
                 "next": {
-                    "observations": self.next_observations[ids, positions].flatten(0, 1),
+                    "observations": self.next_observations[ids, positions].flatten(0, 1).float(),
                     "rewards": self.rewards[ids, positions].flatten(),
                     "dones": dones,
                     "truncations": self.truncations[ids, positions].flatten(),
@@ -763,8 +768,10 @@ class FastDSACReplay(SimpleReplayBuffer):
 class PrioritizedFastDSACReplay(FastDSACReplay):
     _checkpoint_fields = (*FastDSACReplay._checkpoint_fields, "priority_mass", "max_priority_mass")
 
-    def __init__(self, n_env, buffer_size, n_obs, n_act, device, per):
-        super().__init__(n_env, buffer_size, n_obs, n_act, device)
+    def __init__(self, n_env, buffer_size, n_obs, n_act, device, per, *, observation_dtype=torch.float32):
+        super().__init__(
+            n_env, buffer_size, n_obs, n_act, device, observation_dtype=observation_dtype
+        )
         self.alpha = per["alpha"]
         self.epsilon = per["epsilon"]
         self.priority_mass = torch.zeros(n_env, buffer_size, device=device, dtype=torch.float32)

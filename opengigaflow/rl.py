@@ -1761,10 +1761,13 @@ def train_fastdsac(args, logger=None):
 
         n_obs = vecenv.single_observation_space.shape[0]
         n_act = vecenv.single_action_space.shape[0]
+        observation_dtype = getattr(torch, train_config["rollout_dtype"])
+        observation_bytes = torch.finfo(observation_dtype).bits // 8
         float_bytes = torch.finfo(torch.float32).bits // 8
         flag_bytes = torch.iinfo(torch.int64).bits // 8
         replay_bytes = vecenv.num_agents * (
-            learner_args.buffer_size * ((2 * n_obs + n_act + 1) * float_bytes + 2 * flag_bytes) + 2 * flag_bytes
+            learner_args.buffer_size * (2 * n_obs * observation_bytes + (n_act + 1) * float_bytes + 2 * flag_bytes)
+            + 2 * flag_bytes
         )
         if per["enabled"]:
             replay_bytes += (vecenv.num_agents * learner_args.buffer_size + 1) * float_bytes
@@ -1777,7 +1780,10 @@ def train_fastdsac(args, logger=None):
 
         learner = drive_torch.build_fastdsac_drive(vecenv.driver_env, args["policy"], learner_args, device)
         replay_args = (vecenv.num_agents, learner_args.buffer_size, n_obs, n_act, device)
-        replay = PrioritizedFastDSACReplay(*replay_args, per=per) if per["enabled"] else FastDSACReplay(*replay_args)
+        if per["enabled"]:
+            replay = PrioritizedFastDSACReplay(*replay_args, per=per, observation_dtype=observation_dtype)
+        else:
+            replay = FastDSACReplay(*replay_args, observation_dtype=observation_dtype)
         start_round = 0
         best_score = -float("inf")
         stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={})

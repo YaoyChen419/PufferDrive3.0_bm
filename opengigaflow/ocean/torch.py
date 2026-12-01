@@ -429,13 +429,15 @@ class FastDSACDriveCritic(nn.Module):
         self.head = head
         self.fp32_heads = fp32_heads
 
-    def forward_features(self, features, actions, *, detach_head=False):
+    def forward_features(self, features, actions, *, mean_only=False):
         if self.fp32_heads:
             features, actions = features.float(), actions.float()
         with torch.autocast(device_type=features.device.type, enabled=False) if self.fp32_heads else contextlib.nullcontext():
-            if detach_head:
+            if mean_only:
                 weights = {name: parameter.detach() for name, parameter in self.head.named_parameters()}
-                return torch.func.functional_call(self.head, weights, (features, actions))
+                return torch.func.functional_call(
+                    self.head, weights, (features, actions), {"mean_only": True}
+                )
             return self.head(features, actions)
 
     def forward(self, observations, actions):
@@ -444,7 +446,7 @@ class FastDSACDriveCritic(nn.Module):
     def policy_values(self, observations, actions):
         with torch.no_grad():
             features = self.backbone(observations)
-        return self.forward_features(features, actions, detach_head=True)
+        return self.forward_features(features, actions, mean_only=True)
 
 
 class FastDSACIndependentCritic(nn.Module):
@@ -481,27 +483,28 @@ def fastdsac_matmul_flops(actor, critic, target_critic):
 
     def critic_flops(model):
         branches = (model.qnet1, model.qnet2) if isinstance(model, FastDSACIndependentCritic) else (model,)
-        forward = backward = action_backward = 0
+        forward = backward = policy_forward_backward = 0
         for branch in branches:
             backbone_forward, backbone_backward = backbone_flops(branch.backbone)
             head_forward = head_flops(branch.head)
             q_heads = (branch.head.qnet1, branch.head.qnet2) if hasattr(branch.head, "qnet1") else (branch.head,)
             forward += backbone_forward + head_forward
             backward += backbone_backward + 2 * head_forward
-            action_backward += head_forward - sum(head_flops(q_head.std) for q_head in q_heads)
-        return forward, backward, action_backward
+            mean_head_forward = head_forward - sum(head_flops(q_head.std) for q_head in q_heads)
+            policy_forward_backward += backbone_forward + 2 * mean_head_forward
+        return forward, backward, policy_forward_backward
 
     actor_backbone_forward, actor_backbone_backward = backbone_flops(actor.backbone)
     actor_head_forward = head_flops(actor.head)
     actor_forward = actor_backbone_forward + actor_head_forward
     actor_backward = actor_backbone_backward + 2 * actor_head_forward
-    critic_forward, critic_backward, action_backward = critic_flops(critic)
+    critic_forward, critic_backward, policy_critic_flops = critic_flops(critic)
     target_forward, _, _ = critic_flops(target_critic)
 
     return (
         actor_forward,
         actor_forward + target_forward + critic_forward + critic_backward,
-        actor_forward + actor_backward + critic_forward + action_backward,
+        actor_forward + actor_backward + policy_critic_flops,
     )
 
 
