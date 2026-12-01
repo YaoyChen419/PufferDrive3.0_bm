@@ -785,6 +785,7 @@ class PrioritizedFastDSACReplay(FastDSACReplay):
         positions = torch.searchsorted(cumulative, draws, right=True)
         probabilities = self.priority_mass[ids[:, None], positions] / total
         weights = (self.valid_counts[ids, None] * probabilities).pow(-beta).float()
+        del mass, cumulative, total
         batch = self._gather(ids, positions)
         batch["per_weights"] = weights.flatten()
         batch["per_indices"] = (ids[:, None] * self.buffer_size + positions).flatten()

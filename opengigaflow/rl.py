@@ -1674,14 +1674,16 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                         batch = replay.sample(samples_per_agent)
                     else:
                         batch = replay.sample(samples_per_agent, stats["per_beta"])
-                    stats["sampled_transitions"] += batch.batch_size[0]
+                    batch_count = batch.batch_size[0]
+                    stats["sampled_transitions"] += batch_count
                     logs = learner.update(batch, global_step, update_index, logs, priority_feedback=priority_feedback)
+                    del batch
                     stats["updates"] += 1
                     if events is not None:
                         flops_per_transition = monitor.critic_flops_per_transition
                         if learner.actor_update_due(global_step, update_index):
                             flops_per_transition += monitor.actor_flops_per_transition
-                        monitor.update_flops += batch.batch_size[0] * flops_per_transition
+                        monitor.update_flops += batch_count * flops_per_transition
                 stats["losses"] = logs
             learner.step_schedulers()
             if events is not None:
