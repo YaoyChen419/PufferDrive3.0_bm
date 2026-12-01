@@ -168,3 +168,5 @@ Actor、Q1 和 Q2 分别构造一套 3.0 DriveBackbone，各自接原始 FastDSA
 | 2026-12-01 | opengigaflow/fast_dsac.py、opengigaflow/ocean/torch.py、opengigaflow/rl.py | 采集 Actor 只采样动作。Drive 单步回放使用标量折扣，双 Q 共用 Bellman 目标，各自计算分布截断。编译函数返回训练指标和 PER 误差，日志容器写入及优先级回写放在编译区外。 | 固定种子对照验证 CPU 和 CUDA 的动作、损失、梯度范数、更新后参数和 PER 误差逐项一致，覆盖单步、显式多步字段、有无 PER 及两种双 Q 目标选法。aot_eager 验证编译更新。真实 Drive CPU 完成 960 agent-step、8 次 Critic 和 4 次 Actor 更新。4090 默认编译模式的 SPS 待实测。 |
 | 2026-12-01 | opengigaflow/rl.py、opengigaflow/config/opengigaflow.yaml | 新 FastDSAC 训练默认与 PPO 共用 train.total_timesteps，fastdsac.total_timesteps 留给单次覆盖。续训沿用存档预算。启动指令只列算法入口及本次偏离 YAML 默认值的配置，调试按需显式传值。 | 定点核对共享默认值、300M agent-step 换算、独立覆盖及新旧存档的预算恢复。 |
 | 2026-12-02 | README.md | 补充单卡 FastDSAC 的 300M agent-step 启动示例，说明共用默认配置、SwanLab 和模型输出位置。 | 检查 Bash 语法、配置键及 32 workers 时的预算换算。 |
+| 2026-12-02 | README.md | FastDSAC 启动示例为单次训练及其子进程设置 OMP_NUM_THREADS=1。 | 已核对 Bash 命令语法。 |
+| 2026-12-02 | opengigaflow/rl.py、opengigaflow/fast_dsac.py、opengigaflow/ocean/torch.py | 按 SPiCED 统一学习端动作表示。Drive 接收限幅后的控制，回放、在线双 Q、Actor 查 Q 和 TD 目标使用各自裁剪前的策略提议。训练存档升级到 v2，避免载入 v1 的限幅动作回放。 | CPU 和 CUDA 定点核对有效槽位、实际发送动作、回放采样、三条 Q 输入和越界提议的动作梯度。使用替身环境及网络，完整训练曲线待测。 |

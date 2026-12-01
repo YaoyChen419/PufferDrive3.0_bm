@@ -101,7 +101,7 @@ With this worker count, the 300M budget rounds up to 300,023,808 agent-steps.
 RUN="fastdsac-w32-buf64-head256-per-300m-$(date +%Y%m%d-%H%M%S)"
 LOGDIR="$PWD/swanlog/$RUN"
 mkdir -p "$LOGDIR" &&
-SWANLAB_LOGDIR="$LOGDIR" opengigaflow train \
+OMP_NUM_THREADS=1 SWANLAB_LOGDIR="$LOGDIR" opengigaflow train \
     fastdsac.enabled=true \
     run_name="$RUN" \
     train.data_dir="experiments/$RUN" \
@@ -111,6 +111,7 @@ SWANLAB_LOGDIR="$LOGDIR" opengigaflow train \
     fastdsac.batch_size=65536 \
     fastdsac.per.enabled=true \
     fastdsac.checkpoint_format=weights \
+    swanlab_project=opengigaflow \
     swanlab=true
 ```
 
