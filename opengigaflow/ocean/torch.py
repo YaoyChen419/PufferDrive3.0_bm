@@ -525,6 +525,7 @@ def build_fastdsac_actor(env, policy_config, args, device):
     head = Actor(
         backbone.out_dim, env.single_action_space.shape[0], args.num_envs, args.actor_hidden_dim,
         std_min=args.std_min, std_max=args.std_max, log_std_init=args.log_std_init, device=device,
+        compact_head=args.compact_heads,
     )
     return FastDSACDriveActor(backbone, head, policy_config["fp32_heads"])
 
@@ -541,14 +542,20 @@ def build_fastdsac_drive(env, policy_config, args, device):
 
     def critic_factory():
         backbone = build_fastdsac_backbone(env, policy_config, device)
-        head = Critic(backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device)
+        head = Critic(
+            backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device,
+            compact_head=args.compact_heads,
+        )
         return FastDSACDriveCritic(backbone, head, fp32_heads)
 
     def independent_critic_factory():
         branches = []
         for _ in range(2):
             backbone = build_fastdsac_backbone(env, policy_config, device)
-            head = GaussianQNetwork(backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device)
+            head = GaussianQNetwork(
+                backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device,
+                compact_head=args.compact_heads,
+            )
             branches.append(FastDSACDriveCritic(backbone, head, fp32_heads))
         return FastDSACIndependentCritic(*branches)
 

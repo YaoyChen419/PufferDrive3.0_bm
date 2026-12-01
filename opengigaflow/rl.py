@@ -1421,7 +1421,7 @@ class FastDSACMonitor(TrainingDashboard):
 
     def __init__(self, args, collector, learner, logger):
         self.config = dict(
-            args["train"], env=ENV_NAME, total_timesteps=learner.args.total_timesteps * collector.vecenv.num_agents
+            args["train"], env=ENV_NAME, total_timesteps=learner.args.total_rounds * collector.vecenv.num_agents
         )
         self.logger = logger
         self.optimizers = {
@@ -1570,9 +1570,11 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
 def restore_fastdsac_checkpoint(state, learner, replay, args):
     from dataclasses import asdict
 
+    from opengigaflow.fast_dsac import BaseArgs
+
     model = state["model"]
     learner_args = asdict(learner.args)
-    saved_args = model["fastdsac_args"]
+    saved_args = asdict(BaseArgs.from_checkpoint(model["fastdsac_args"]))
     if not learner_args["compile"] and not saved_args["compile"]:
         saved_args = {**saved_args, "compile_mode": learner_args["compile_mode"]}
     if saved_args != learner_args:
@@ -1668,7 +1670,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
             if global_step > args.learning_starts and stats["valid_transitions"]:
                 logs = None
                 if priority_feedback is not None:
-                    stats["per_beta"] = per["beta0"] + (1.0 - per["beta0"]) * round_index / args.total_timesteps
+                    stats["per_beta"] = per["beta0"] + (1.0 - per["beta0"]) * round_index / args.total_rounds
                 for update_index in range(args.num_updates):
                     if priority_feedback is None:
                         batch = replay.sample(samples_per_agent)
@@ -1740,15 +1742,34 @@ def train_fastdsac(args, logger=None):
         defaults = BaseArgs()
         fastdsac_config = args["fastdsac"]
         per = fastdsac_config["per"]
+        saved_args = BaseArgs.from_checkpoint(state["model"]["fastdsac_args"]) if state is not None else None
+        target_agent_steps = fastdsac_config["total_timesteps"]
+        if target_agent_steps is None:
+            if saved_args is None:
+                target_agent_steps = defaults.total_rounds * vecenv.num_agents
+            elif "total_rounds" in state["model"]["fastdsac_args"]:
+                target_agent_steps = state["model"]["config"]["fastdsac"]["total_timesteps"]
+            else:
+                target_agent_steps = saved_args.total_rounds * saved_args.num_envs
+        total_rounds = (target_agent_steps + vecenv.num_agents - 1) // vecenv.num_agents
+        fastdsac_config["total_timesteps"] = target_agent_steps
+        compact_heads = saved_args is None or saved_args.compact_heads
+        actor_hidden_dim = args["policy"]["actor_hidden_size"] if compact_heads else saved_args.actor_hidden_dim
+        critic_hidden_dim = args["policy"]["critic_hidden_size"] if compact_heads else saved_args.critic_hidden_dim
+
         overrides = {
             key: fastdsac_config[key]
-            for key in ("total_timesteps", "batch_size", "buffer_size")
+            for key in ("batch_size", "buffer_size")
             if fastdsac_config[key] is not None
         }
         learner_args = replace(
             defaults,
             **overrides,
             num_envs=vecenv.num_agents,
+            total_rounds=total_rounds,
+            compact_heads=compact_heads,
+            actor_hidden_dim=actor_hidden_dim,
+            critic_hidden_dim=critic_hidden_dim,
             seed=seed,
             cuda=use_cuda,
             amp=train_config["precision"] == "bfloat16",
@@ -1803,7 +1824,7 @@ def train_fastdsac(args, logger=None):
                     os.replace(best_path + ".tmp", best_path)
             print(f"Resumed FastDSAC from {resume_path}: round={start_round}, agent_steps={stats['agent_steps']}")
 
-        stop_round = learner_args.total_timesteps
+        stop_round = learner_args.total_rounds
         if train_config["stop_after_epochs"] is not None:
             stop_round = min(stop_round, start_round + train_config["stop_after_epochs"])
 
@@ -2506,7 +2527,7 @@ def load_policy(args, vecenv):
     if isinstance(checkpoint, dict) and "fastdsac_args" in checkpoint:
         from opengigaflow.fast_dsac import BaseArgs
 
-        learner_args = BaseArgs(**checkpoint["fastdsac_args"])
+        learner_args = BaseArgs.from_checkpoint(checkpoint["fastdsac_args"])
         actor = drive_torch.build_fastdsac_actor(vecenv.driver_env, args["policy"], learner_args, device)
         return opengigaflow.pytorch.load_policy_weights(actor, checkpoint["actor"])
 

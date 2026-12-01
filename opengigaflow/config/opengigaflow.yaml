@@ -394,6 +394,7 @@ eval:
 fastdsac:
   enabled: false
   checkpoint_format: full
+  # Target in agent-steps, rounded up to a full collection round. Null uses the learner default.
   total_timesteps: null
   batch_size: null
   buffer_size: null

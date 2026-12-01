@@ -75,24 +75,31 @@ class GaussianQNetwork(nn.Module):
         v_min: float,
         v_max: float,
         device: torch.device = None,
+        *,
+        compact_head: bool = False,
     ):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(n_obs + n_act, hidden_dim, device=device),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim // 2, device=device),
-            nn.GELU(),
-        )
-        self.mu = nn.Sequential(
-            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
-            nn.GELU(),
-            nn.Linear(hidden_dim // 4, 1, device=device),
-        )
-        self.std = nn.Sequential(
-            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
-            nn.GELU(),
-            nn.Linear(hidden_dim // 4, 1, device=device),
-        )
+        if compact_head:
+            self.net = nn.Sequential(nn.Linear(n_obs + n_act, hidden_dim, device=device), nn.GELU())
+            self.mu = nn.Sequential(nn.Linear(hidden_dim, 1, device=device))
+            self.std = nn.Sequential(nn.Linear(hidden_dim, 1, device=device))
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(n_obs + n_act, hidden_dim, device=device),
+                nn.GELU(),
+                nn.Linear(hidden_dim, hidden_dim // 2, device=device),
+                nn.GELU(),
+            )
+            self.mu = nn.Sequential(
+                nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+                nn.GELU(),
+                nn.Linear(hidden_dim // 4, 1, device=device),
+            )
+            self.std = nn.Sequential(
+                nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+                nn.GELU(),
+                nn.Linear(hidden_dim // 4, 1, device=device),
+            )
         self.v_min = v_min
         self.v_max = v_max
 
@@ -117,6 +124,8 @@ class Critic(nn.Module):
         v_min: float,
         v_max: float,
         device: torch.device = None,
+        *,
+        compact_head: bool = False,
     ):
         super().__init__()
         self.qnet1 = GaussianQNetwork(
@@ -126,6 +135,7 @@ class Critic(nn.Module):
             v_min=v_min,
             v_max=v_max,
             device=device,
+            compact_head=compact_head,
         )
         self.qnet2 = GaussianQNetwork(
             n_obs=n_obs,
@@ -134,6 +144,7 @@ class Critic(nn.Module):
             v_min=v_min,
             v_max=v_max,
             device=device,
+            compact_head=compact_head,
         )
         self.device = device
 
@@ -153,29 +164,36 @@ class Actor(nn.Module):
         std_max: float = 0.5,
         log_std_init: float = --3,
         device: torch.device = None,
+        *,
+        compact_head: bool = False,
     ):
         super().__init__()
         self.n_act = n_act
-        self.net = nn.Sequential(
-            nn.Linear(n_obs, hidden_dim, device=device),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim // 2, device=device),
-            nn.GELU(),
-        )
-        self.fc_mu = nn.Sequential(
-            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
-            nn.GELU(),
-            nn.Linear(hidden_dim // 4, n_act, device=device),
-        )
-        self.fc_log = nn.Sequential(
-            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
-            nn.GELU(),
-            nn.Linear(hidden_dim // 4, n_act, device=device),
-        )
-        nn.init.uniform_(self.fc_mu[2].weight, -0.001, 0.001)
-        nn.init.zeros_(self.fc_mu[2].bias)
-        nn.init.uniform_(self.fc_log[2].weight, -0.001, 0.001)
-        nn.init.constant_(self.fc_log[2].bias, log_std_init)
+        if compact_head:
+            self.net = nn.Sequential(nn.Linear(n_obs, hidden_dim, device=device), nn.GELU())
+            self.fc_mu = nn.Sequential(nn.Linear(hidden_dim, n_act, device=device))
+            self.fc_log = nn.Sequential(nn.Linear(hidden_dim, n_act, device=device))
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(n_obs, hidden_dim, device=device),
+                nn.GELU(),
+                nn.Linear(hidden_dim, hidden_dim // 2, device=device),
+                nn.GELU(),
+            )
+            self.fc_mu = nn.Sequential(
+                nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+                nn.GELU(),
+                nn.Linear(hidden_dim // 4, n_act, device=device),
+            )
+            self.fc_log = nn.Sequential(
+                nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+                nn.GELU(),
+                nn.Linear(hidden_dim // 4, n_act, device=device),
+            )
+        nn.init.uniform_(self.fc_mu[-1].weight, -0.001, 0.001)
+        nn.init.zeros_(self.fc_mu[-1].bias)
+        nn.init.uniform_(self.fc_log[-1].weight, -0.001, 0.001)
+        nn.init.constant_(self.fc_log[-1].bias, log_std_init)
         self.register_buffer("std_min", torch.as_tensor(std_min, device=device))
         self.register_buffer("std_max", torch.as_tensor(std_max, device=device))
         self.register_buffer("mu_min", torch.as_tensor(-1, device=device))
@@ -253,7 +271,7 @@ class BaseArgs:
     # Environment and training
     num_envs: int = 128
     num_eval_envs: int = 128
-    total_timesteps: int = 100000
+    total_rounds: int = 100000
     learning_starts: int = 10
     num_updates: int = 2
     policy_frequency: int = 2
@@ -286,6 +304,7 @@ class BaseArgs:
     v_max: float = 250.0
     critic_hidden_dim: int = 1024
     actor_hidden_dim: int = 512
+    compact_heads: bool = False
     use_cdq: bool = True
     bias: float = 0.1
 
@@ -310,6 +329,13 @@ class BaseArgs:
     eval_interval: int = 1000
     render_interval: int = 5000
     save_interval: int = 20000
+
+    @classmethod
+    def from_checkpoint(cls, settings):
+        settings = dict(settings)
+        if "total_rounds" not in settings:
+            settings["total_rounds"] = settings.pop("total_timesteps")
+        return cls(**settings)
 
 
 class SimpleReplayBuffer(nn.Module):
@@ -1025,17 +1051,17 @@ def build_fastdsac(
     )
     q_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         q_optimizer,
-        T_max=args.total_timesteps,
+        T_max=args.total_rounds,
         eta_min=torch.tensor(args.critic_learning_rate_end, device=device),
     )
     actor_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         actor_optimizer,
-        T_max=args.total_timesteps,
+        T_max=args.total_rounds,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
     alpha_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         alpha_optimizer,
-        T_max=args.total_timesteps,
+        T_max=args.total_rounds,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
     policy_noise = args.policy_noise
