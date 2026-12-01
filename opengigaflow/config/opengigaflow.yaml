@@ -3,6 +3,9 @@ num_scenarios: 3
 wandb: false
 wandb_project: opengigaflow
 wandb_group: debug
+swanlab: false
+swanlab_project: opengigaflow
+swanlab_group: debug
 # Unique run identifier. Doubles as the logger run id, so relaunching with the
 # same run_name and train.data_dir resumes that run instead of starting a new one.
 run_name: default_run
@@ -257,7 +260,7 @@ policy:
   fp32_heads: true
   # Fused CUDA kernels for the per-slot encoders and their max-pool (same bf16 math, fewer activation bytes)
   fused_slot_encoder: true
-  action_type: discrete
+  action_type: continuous
 train:
   seed: 42
   # Filename of the final model copy written into train.data_dir when training ends.
@@ -387,3 +390,14 @@ eval:
   observation_replay_writer_count: 4
   # Options: sample | mode | mean
   action_selection: mean
+
+fastdsac:
+  enabled: false
+  total_timesteps: null
+  batch_size: null
+  buffer_size: null
+  per:
+    enabled: false
+    alpha: 0.4
+    beta0: 0.4
+    epsilon: 1.0e-6

@@ -1,0 +1,158 @@
+# FastDSAC 接入方案与改动记录
+
+当前分支为 `debug/FastDSAC`，OpenGigaFlow 起点为 `cda8d31`。本文件记录当前方案、各步完成情况和仍需确认的事项。
+
+## 接入边界
+
+- 先接原始 FastDSAC 的 critic 目标与损失、actor 和温度损失、更新频率、target 软更新及均匀回放规则。`BaseArgs` 的原始默认值保留。运行配置沿用 3.0 的设备、精度、编译开关和梯度裁剪上限。
+- 原始来源为 `luge66/FastDSAC@7c916b430d474ee80df0dc391ddfd1c90c50bbe0`。SPiCED 的 `02f748e3` 用于对照此前的原始算法提取。3.0 网络直接使用原始 Actor 和双分布 Q 头。
+- 当前 FastDSAC 复用 3.0 的前馈 DriveBackbone。Actor 与 Critic 各持有一套主干，Q1 和 Q2 共用 Critic 的主干。
+- 沿用作者的目录、配置层级、训练与评估入口。PPO 默认启用作者已有的连续策略。FastDSAC 只在需要的位置追加专属字段和入口。
+
+## 3.0 环境与配置
+
+环境步长已经在 `opengigaflow/config/opengigaflow.yaml` 的 `env.dt` 中设为 `0.3` 秒。它是 Hydra 配置的默认值，可通过 CLI 覆盖。FastDSAC 直接从现有环境工厂读取生效的 `env` 和 `vec`，配置中只保留一处步长来源。调试时查看运行目录中 `fastdsac_model.pt` 保存的配置和实际参数。
+
+| 所在配置段 | 3.0 当前设置 | 接入时的处理 |
+|---|---|---|
+| `env` | `simulation_mode: gigaflow`、`dt: 0.3`、`scenario_length: 1200`，开启首局错峰和提前结束 | 沿用当前地图、奖励、步长与重置规则。完整场景上限对应 `1200 × 0.3 = 360` 模拟秒。 |
+| `vec` | 多进程环境要求 worker 数与 Drive 实例数相等，`batch_size` 表示每次接收的 worker 数 | 单卡调试时通过现有 `vec.*` 参数设置并行规模，实例默认值继续留在作者配置原处。 |
+| `policy` | Drive 接收纵向与横向两维归一化 jerk | PPO 默认使用连续高斯策略。PPO 和 FastDSAC 均从环境动作空间读取维度、范围和 dtype。 |
+| `train` | PPO 的 `bptt_horizon: 128` 用于 rollout 和 GAE | FastDSAC 按原始单步 TD 定义样本。 |
+
+3.0 把重置前观测和上一动作的回报一起返回，同时清零下一动作的 mask。FastDSAC 采集时按 agent ID 配对动作与回报，单独判断这条样本是否有效。真实终止停止 bootstrap，时间截断使用 3.0 返回的重置前观测。重置后的第一帧作为下一次采集的起点。
+
+3.0 现有样本筛选服务于 PPO，依据本轮 rollout 的 advantage。原始 FastDSAC 首阶段使用均匀回放。后续要引入优先回放时，再确定优先级、样本单位和是否需要时序片段。
+
+## 按作者版式追加
+代码注释一律使用英文
+| 路径 | 拟新增内容 |
+|---|---|
+| `opengigaflow/config/opengigaflow.yaml` | 顶层 `fastdsac:` 默认关闭，支持显式覆盖采集轮转数、名义学习批量和每槽回放容量。 |
+| `opengigaflow/config_schema.py` | 追加 FastDSAC 配置字段和专属校验。继续复用当前环境、向量和资源校验。 |
+| `opengigaflow/rl.py` | 在现有训练入口派发 FastDSAC，复用配置、环境工厂和运行目录，完成后保存 Actor、Critic 和目标 Critic。 |
+| `opengigaflow/fast_dsac.py` | 保留原始学习计算、网络头、回放和许可，按 Actor、Critic 两支管理参数和梯度。 |
+| `opengigaflow/ocean/torch.py` | 复用 DriveBackbone，新增 FastDSAC 的 Actor 和 Critic 包装及构造入口。 |
+
+## 执行顺序
+
+1. **配置和算法核心。** 按表新增字段和入口，逐项对照原始损失、更新调度与默认值。网络待接期间，FastDSAC 入口给出明确状态。
+2. **3.0 采样与回放接口。** 复用环境收发，核对普通步骤、真实终止、时间截断和重置后的第一帧。单卡并行规模和回放内存按 3.0 的实际观测维度计算。任何运行时容量覆盖都在调试配置里显式记录。
+3. **两套前馈主干。** 按 3.0 的网络配置构造 Actor 和 Critic 的主干，连接原始三个头，核对二维连续动作和两支各自的更新。
+4. **按结果再改组件。** 依据实际问题，每次只改一项。优先回放、时序长度和新版编码器分别记录改动原因与结果。
+
+## FastDSAC 环境接口方案
+
+### 复用现有入口
+
+在 `opengigaflow/rl.py` 的 FastDSAC 训练段接入采集。复用 `load_env`、`vecenv.async_reset`、`recv`、`send` 和 `close`。从规范化后的 YAML 继承 `env` 和 `vec`，沿用 `env.dt=0.3`、现有奖励、地图和重置规则。让向量工厂处理 `vec.num_workers=auto` 和 `vec.batch_size=auto`。二维连续 jerk 的维度、范围和 dtype 从 `single_action_space` 读取，观测布局从 `single_observation_space` 读取。PPO、模拟器、动作解码和向量后端保持现有实现。
+
+### 采集与回报配对
+
+`recv()` 返回观测、奖励、终止、截断、环境统计、agent ID 和 mask。每次收发按返回的 agent ID 对应同一组 worker。初次收包只得到初始观测。后续用 agent ID 找到上次发送的观测、动作和有效标记，再配对本次奖励和下一观测。共享缓冲需要在 worker 重写前复制仍要保留的数据。
+
+mask 表示当前帧对应的下一动作是否可作为学习样本，上一动作的样本有效性取发送时记录的 mask。盲视和幽灵刹车 agent 也可能被 mask，但环境仍接收一整组动作。采集继续给整组提供策略动作，mask 只控制样本入库。回放保存传给环境动作空间的动作。奖励直接使用 3.0 的返回值，归一化由原始学习器配置决定。
+
+| 环境返回 | 采集与回放处理 |
+|---|---|
+| 普通一步，上一动作有效 | 写入当前回报和下一观测，`done=False`、`truncation=False`。 |
+| 真实终止，包括同时出现终止与截断 | 写入上一动作的最后一条有效经验，`done=True`、`truncation=False`。真实终止优先，停止 bootstrap。 |
+| 场景提前结束、到时或地图重采样，且未真实终止 | 写入上一动作的有效经验，`done=True`、`truncation=True`，使用这一帧的重置前观测做 bootstrap。下一帧才是新场景起点。 |
+| 初次收包、只执行重置的收包、上一动作无效 | 当前观测可作后续采集起点。没有有效的上一动作和回报可写入回放。 |
+
+### 回放与训练时钟
+
+采集输出沿用学习器既有 TensorDict 字段：根层为 `observations` 和 `actions`，`next` 下为 `observations`、`rewards`、`dones`、`truncations`。单步回放抽样时填写 `effective_n_steps=1`。agent ID 只用于配对和回放写入。
+
+原始均匀回放按 agent 槽位整批写入，并从每个槽位均匀抽取历史。3.0 每包的有效样本量会变化。建议在平台侧为每个 agent 槽位单独记录写入位置和有效条数，在有数据的槽位上沿用等额、槽内均匀抽样。空槽排除在抽样外，记录参与抽样的槽位数和实际训练条数。完全有效时，用同样的抽样数量核对与原始回放的对应关系。若实际训练需要固定批量补齐或全局均匀抽样，先单独评估它对样本权重的影响。
+
+学习时钟以所有 worker 各完成一次收包轮转为单位；预热条件和每轮梯度更新次数沿用原始 FastDSAC。分别记录收包槽位、有效入库经验、实际学习样本和梯度更新次数。接入时核对初始收包、重置帧、空回放及学习率调度的计数，避免把一次部分收包当成一次完整更新周期。
+
+真实运行前按槽位数和观测维度显式配置回放容量。以 16 worker、每 worker 1,024 个槽位、默认观测 824 维为例，两份 FP32 观测每保留 128 步约占 12.88 GiB。原始 `buffer_size=51200` 在该规模下仅这两份观测就约占 5.03 TiB。原始算法默认值保留。本阶段先用小环境和少量经验验证接口，4090 实训的容量覆盖单独确定并记录。
+
+### 回放与时钟的实际差异
+
+`FastDSACReplay` 复用原始回放的存储字段，给每个 agent 槽位独立记录有效长度和写入位置。按原版的 `max(1, batch_size // num_agents)` 给每个有数据的槽位分配同样的抽样数，槽内均匀有放回抽样。空槽跳过，所以实际学习批量可能小于名义批量。当前 3.0 适配支持对称观测、单步 TD 和原始默认关闭的奖励归一化。
+
+单组和多组都沿用 3.0 的顺序。每收到一组数据，就用当前策略发送该组的下一步动作，完整轮转收齐后才执行 FastDSAC 更新。更新前已经发送的动作继续使用旧权重，观测沿用 3.0 的原始编码输入。收完最后一轮也照常发送，步数和回放只计入已经收回的数据。初始收包不计训练步。预热判断仍为 `global_step > learning_starts`，每轮更新次数和学习率调度时机沿用原版。预热期间调度器先于第一次优化器更新，PyTorch 会提示这一顺序，当前保留原行为。
+
+### 验证顺序
+
+1. 用两组轮转收包检查 agent ID 配对，覆盖普通一步、真实终止、截断、同时终止与截断、重置和 mask 无效的情况。
+2. 用少量 3.0 环境采集，核对二维动作、真实重置前观测、样本字段，以及部分收包与完整轮转的计数。固定动作只用于这一步验证。
+3. 对接少量真实回放经验，核对梯度归属、裁剪、目标网络更新和模型保存。4090 上的正式训练规模另行验证。
+
+## 连续动作与环境边界
+
+- 3.0 原有的连续 PPO 从高斯分布采样，用原始动作计算对数概率并保存到 rollout。发送时才按 Drive 的动作空间裁剪。当前默认启用这条训练路径。
+- FastDSAC 的采集使用相同的发送规则，回放写入实际发送的动作。学习器内部沿用原始高斯采样、对数概率和 Q 计算。
+- Drive 接收形状为 `[agent_batch, 2]` 的 FP32 动作，纵向和横向 jerk 都在 `[-1, 1]` 内。物理量解码、`env.dt`、奖励、终止和重置由 3.0 环境处理。
+- 评估默认的 `mean` 对连续策略取高斯均值。CARLA 和 nuPlan 在动作出口使用同一动作空间约束。已有的离散 checkpoint 按其保存的配置加载，继续使用离散动作表。
+
+## Actor／Critic 双主干
+
+默认观测为 824 维。Actor 和 Critic 各用一套 3.0 DriveBackbone，各自输出 1024 维特征，层数和宽度读取现有 `policy` 配置。Actor 使用原始高斯头，生成环境要求的二维连续 jerk。采集层按动作空间裁剪并发送 FP32 动作。回放保存实际发送的动作。Critic 把自己的观测特征与动作拼接，交给独立的 Q1 和 Q2。目标 Critic 持有独立的主干和双 Q 副本。
+
+- Critic 阶段更新 Critic 主干和 Q1/Q2，三者作为一组裁剪。
+- Actor 阶段更新 Actor 主干和策略头，二者作为一组裁剪。Critic 参数固定，保留 Q 对动作的梯度。
+- 两组沿用 `train.max_grad_norm`，默认 0.5。原始三个头的层数、损失公式、更新时钟和 PPO 路径保持原样。
+- 运行入口保留 3.0 有效槽位计数和交通控制类别，沿用 BF16 主干和 FP32 输出头。回放容量可用 `fastdsac.buffer_size` 显式配置，实际参数随模型保存。
+
+### 三套独立主干
+
+Actor、Q1 和 Q2 分别构造一套 3.0 DriveBackbone，各自接原始 FastDSAC 头。两个 Q 的目标副本也分别保留自己的主干。Actor 整支使用 0.5 梯度上限，两个 Q 的主干及输出头合并计算范数，共用一个 0.5 上限。Actor 阶段继续固定两条 Critic 支路，只通过 Q 对动作的梯度更新 Actor。环境仍接收范围内的二维 FP32 连续动作。
+
+切换行 `# critic_factory = independent_critic_factory` 位于 `opengigaflow/ocean/torch.py` 的 `build_fastdsac_drive` 内。当前默认运行 Actor／Critic 双主干。
+
+## FastDSAC 训练日志和终端面板
+
+- 训练使用 3.0 的 SwanLab、TensorBoard 和终端面板。沿用现有开关、运行名和输出目录。运行目录保存 config.yaml，FastDSAC 模型和远端配置记录学习器实际参数。
+- environment/ 指标直接来自 Drive 的 infos。PPO 和 FastDSAC 共用 3.0 的字段展开、episode 加权和窗口归约。距离和违规先按窗口求和，再按 3.0 的分母生成比率。只用于终端的窗口总量继续从曲线中排除。
+- 日志横轴和 SPS 使用走过的 agent 槽位数。FastDSAC 首次重置收包不计步，每完成一轮全 worker 收发后加上总槽位数。FastDSAC 面板把进度记作 Round，预计剩余时间根据目标轮数换算出的总 agent-step 计算。
+- fastdsac/ 报告累计有效经验、累计抽样条数和 Critic 更新次数。losses/fastdsac/ 记录发布窗口内最近一次更新轮的原始学习指标。预热期间没有损失点。learning_rate/ 分别记录 Actor、Critic 和温度优化器的当前学习率。
+- 面板沿用 CPU、GPU、DRAM 和 VRAM 采样，计时分为 Collect 和 Train。当前没有 FastDSAC 模型 FLOPs 估算，省略 MFU。日志观察原有收发和更新流程，奖励、样本有效性、学习时钟和学习计算沿用当前实现。
+
+## FastDSAC 定期保存与续训
+
+- train.checkpoint_interval 按完整采集轮次计算。每到间隔和本次训练结束保存 trainer_state.pt 与 models/fastdsac_model.pt，保留最新版本。本次退出时同步生成运行目录下的 fastdsac_model.pt，评估入口沿用原路径。
+- 同一 train.data_dir 重新启动会自动恢复，也可用 train.resume_state_path 指定存档。续训沿用存档的环境、网络、回放和总轮数。本次只跑若干轮时，用 train.stop_after_epochs 限制本次运行。
+- trainer_state.pt 保存模型和目标网络、三个优化器及调度器、梯度缩放器、Q 标准差统计、回放内容及位置、训练计数和 RNG 状态。存档写完再替换旧文件。回放随完整训练状态存盘，写入时需要为新旧两份训练状态预留空间。
+- Drive 从正常重置开始新场景。恢复时丢弃前一进程的在途动作，首次收发仍不计训练步。学习更新的时钟沿用存档中的轮次。
+
+- 定期和结束保存时，按 PPO 的规则用最近已汇总的训练采集 score 比较历史最佳值。仅严格超过才替换 best_models/best_fastdsac_model.pt，文件可直接用于统一评估。trainer_state.pt 同时保存历史最佳分数。跨目录续训时，已有最佳权重随存档一起迁移。单独移动存档时应一并保留 best_models。
+
+## FastDSAC 优先经验回放
+
+- 通过 fastdsac.per.enabled=true 开启。默认关闭，保留均匀回放。PER 默认 alpha=0.4、beta0=0.4、epsilon=1e-6。beta 按完成的采集轮次占目标轮次的比例升至 1。
+- 各有数据的 agent 槽位沿用原样本配额。槽内按优先级有放回抽取单条有效 transition，继续做单步 TD。新入库的位置使用历史最大优先质量，重复抽中的位置取本批最大新质量。
+- 优先级信号取本次 Critic 前向中两个 Q 的绝对均值 TD 残差的平均。每个槽位计算一次累计质量用于抽样与概率计算。用槽内有效条数 N 和抽样概率 P 计算 (N × P)^(-beta)，权重只用于 Critic 两支逐样本损失归约。Actor 和温度共用这批观测，沿用各自原有的均值归约。
+- 每次 Critic 更新只计算一次双 Q 和目标。随后回写优先级，再按原有频率更新 Actor 和温度。训练日志记录 fastdsac/per_beta。续训保存并恢复优先质量、历史最大质量和退火进度。已有均匀回放存档仍可按原模式恢复。
+
+## 时序目标与训练间隔
+
+- 暂保留 FastDSAC 单步 TD。底层 Critic 支持按实际步数计算 gamma 的幂。后续若接入 3-step，均匀回放和 PER 共用连续样本构造。必须检查同一 agent 的环境步是否连续，处理 mask 中断、真实终止和时间截断。默认 dt=0.3 秒时，3-step 直接使用奖励的窗口为 0.9 秒。PPO 则在 128 格 rollout 内计算 GAE。
+- PPO 每攒齐一个 rollout 计算一次 GAE 和 advantage 筛选，再对保留样本随机重排并训练 3 遍。FastDSAC 每完成一次全 worker 收发轮转，在预热后进行 2 次抽样和 Critic 更新，其中第二批还用于 Actor 和温度。PER 每次 Critic 更新后回写该批优先级。
+- 以 16 worker × 1024 槽位、vec.batch_size=auto 为例。每次收包 8 个 worker，2 次收包完成 1 轮，对应 16384 个采集槽位。128 轮累计 2097152 个槽位。按 PPO 实测的 masked_fraction=0.271、kept_fraction=0.906、优化器批量 32768 和残批处理估算，PPO 约做 126 次优化器更新，Actor 和 Critic 的样本复用率各约 1.97。FastDSAC 在预热后、槽位均有数据、学习批量 32768 时，对应 256 次 Critic 和 128 次 Actor 更新，样本复用率为 4 和 2。PER 开启时抽样与回写各 256 次。
+- 做对照时使用相同采集槽位数作为分母，分别报告实际 Critic 和 Actor 样本量、更新次数及 SPS。16 worker 时，FastDSAC 将学习批量设为 16384 可把 Critic 样本复用率降到约 2，Actor 则约为 1。更改学习批量会改变每次计算规模，更新触发频率保持原规则。筛选和抽样次数按各自环节报告。
+
+## 维护与改动摘要
+
+每次动手前读项目根目录的 `AGENTS.md` 和 `CLAUDE.md`，以当前分支的解释和操作细则为准。每次改动完成后，在此处追加一条记录，写明日期、涉及文件、改动内容、验证结果和待确认事项。
+
+| 日期 | 涉及文件 | 改动摘要 | 验证与状态 |
+|---|---|---|---|
+| 2026-11-30 | `Codex.md` | 建立 FastDSAC 分区方案。记录 `env.dt=0.3` 的配置来源、原始算法边界及 Mode B 网络接入顺序。 | 已读仓库操作说明并核对 YAML。现有 SwanLab 工作区改动已保留，FastDSAC 实现待开始。 |
+| 2026-11-30 | `opengigaflow/config/opengigaflow.yaml`、`opengigaflow/config_schema.py`、`opengigaflow/rl.py`、`opengigaflow/fast_dsac.py`、`opengigaflow/fast_dsac.LICENSE`、`pyproject.toml`、`MANIFEST.in` | 完成第一阶段。追加默认关闭的 `fastdsac.enabled` 和独立训练入口，引入原始默认参数、均匀回放、归一化、损失及更新逻辑，并留出 actor、critic 网络工厂接口。环境用当前 `env` 和 `vec` 配置，`env.dt` 默认 `0.3` 秒。 | 源码比对确认原始参数、回放、归一化及损失计算一致。定点验证通过 Hydra 默认值与覆盖、PPO 与 FastDSAC 派发、CPU 回放与 critic、actor、温度及 target 更新。入口在网络和采集适配接通前明确停止。未启动模拟训练。 |
+| 2026-11-30 | `Codex.md` | 补充 3.0 环境接口方案，明确动作与回报配对、终止和截断、回放适配以及训练时钟。 | 已核对向量收发、C 重置、Python 重采样和原始回放源码。本轮只更新方案。 |
+| 2026-11-30 | `opengigaflow/rl.py`、`Codex.md` | 完成环境接入第 1 步。FastDSAC 采集按 3.0 的 agent ID 配对动作与回报，发送整组连续动作。动作在发送边界按环境范围裁剪，回放字段保存实际传入环境的动作。按发送时的 mask 决定样本有效性，真实终止优先于截断，保留重置前观测。沿用 3.0 的原始奖励。 | CPU 两组轮转收包验证通过，覆盖普通步、mask、共享观测覆盖、动作边界、终止、截断和重置。真实模拟器、回放写入和训练时钟待接，Mode B 网络留到后续。 |
+| 2026-11-30 | `opengigaflow/fast_dsac.py`、`opengigaflow/rl.py`、`Codex.md` | 完成环境接入第 2 步。接通有效样本均匀回放及完整轮转的预热、抽样、更新和调度。记录空槽处理、原始策略返回值和多组收发时序。 | CPU 验证通过空回放、环形覆盖、单组及双组时钟、替身网络闭环更新。原始算法函数和默认值经源码对照一致。Mode B、真实模拟器和 CUDA 待接通后验证。 |
+| 2026-11-30 | `opengigaflow/rl.py`、`Codex.md` | 单组和多组均对齐 3.0 的收发顺序。每组收包后先发送动作，完整轮转结束再更新。 | CPU 定点验证通过单组、双组的逐组收发、权重生效时机、最后一轮发送及更新次数。 |
+| 2026-11-30 | `opengigaflow/ocean/torch.py`、`opengigaflow/fast_dsac.py`、`opengigaflow/rl.py`、FastDSAC 配置、`Codex.md` | 接入一个 3.0 共享主干和原始 Actor／Q1／Q2，Actor 与 Critic 的梯度都更新共享主干，各阶段按默认 0.5 裁剪。训练使用原入口，保存模型和生效参数。 | 本机 4060、两个真实 worker、BF16 主干与 FP32 头跑通。关闭编译时完成 896 agent-step、6 次 Critic 和 3 次 Actor 更新，核对两阶段梯度、目标网络及保存。开启编译和融合槽位编码时完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新。4090 正式规模待验证。 |
+| 2026-11-30 | `opengigaflow/ocean/torch.py`、`opengigaflow/fast_dsac.py`、`opengigaflow/rl.py`、`Codex.md` | 采用方案二。Actor 和 Critic 各用一套 3.0 主干，Q1/Q2 共用 Critic 主干。两支分别裁剪，保存两个在线主干。 | 本机 4060、两个真实 worker 完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新。确认所有发出的动作是范围内的二维 FP32，两支参数独立更新。验证关闭编译，融合编码保持开启。 |
+| 2026-11-30 | `opengigaflow/ocean/torch.py`、`Codex.md` | 增加 Actor、Q1 和 Q2 各自独立的三主干接法。切换行保留为注释，双 Q 梯度合并裁剪。 | 在验证进程内启用三主干，本机 4060、两个真实 worker 完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新。确认三套主干参数独立、目标 Critic 两套主干、联合裁剪和二维 FP32 动作。验证关闭编译，融合编码保持开启。 |
+| 2026-12-01 | `opengigaflow/config/opengigaflow.yaml`、`rl.py`、`pytorch.py`、CARLA／nuPlan 动作出口、`tests/unit_tests/test_action_selection.py` | PPO 默认启用连续策略。PPO、FastDSAC、评估和联仿在动作出口按 Drive 动作空间裁剪。PPO 保留原始采样和对数概率，FastDSAC 回放保留发送动作，学习器计算沿用原版。评估的 `mean` 支持连续高斯策略。 | 真实 Drive 环境，CPU PPO 完成 512 agent-step 并保存模型，`selfplay_fast` 默认 `mean` 完成 1 场、500 步并输出指标。RTX 4060 上 FastDSAC 完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新，634 条有效经验，损失有限并保存模型。逐批核对三条路径的二维 FP32 动作和范围，核对旧 checkpoint 的离散配置恢复。短跑关闭编译，CARLA／nuPlan 已核对语法，待联仿实跑。 |
+| 2026-12-01 | opengigaflow/rl.py、Codex.md | FastDSAC 复用 3.0 的日志后端、环境指标归约和终端面板。修正 PPO 和 FastDSAC 共用的指标展开函数引用。用 agent-step 作为日志横轴，按轮次显示采集进度。分别记录算法损失、三组学习率及回放计数。 | RTX 4060 上两次真实 Drive 短跑均完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新。核对 episode 加权、真实完成回合的距离和违规指标、最终日志步数及两路输出一致。日志后端通过本地记录器验证，未上传，也未生成 TensorBoard 事件文件。短跑关闭编译。审查后清理临时训练目录。 |
+| 2026-12-01 | opengigaflow/rl.py、fast_dsac.py、ocean/torch.py、评估配置与回放、viz.py | 同一个 opengigaflow eval <benchmark> load_model_path=<checkpoint> 入口按权重内容加载 PPO 或 FastDSAC。FastDSAC 复用训练用的 Actor 构造与原始高斯参数。配置随模型目录读取，旧 FastDSAC 独立模型可读取内嵌配置。沿用 3.0 的动作选择、环境、指标和回放。回放缺省状态价值时显示短横线。 | RTX 4060 短跑保存 FastDSAC checkpoint，CPU 下验证带 config.yaml 和独立 checkpoint 均可完成 selfplay_fast，仓库旧离散 PPO 也通过同一入口。各运行 1 场、500 步。核对 mean、mode、sample 的高斯动作和对数概率，确认可生成 FastDSAC HTML 回放。验证关闭编译，临时产物已清理。 |
+| 2026-12-01 | opengigaflow/rl.py、opengigaflow/fast_dsac.py | FastDSAC 复用训练平台的 checkpoint 间隔、阶段停止和续训入口。恢复学习器、回放、轮次和随机状态，并从 Drive 正常重置。 | RTX 4060 上真实 Drive 短跑在第 5、10、12 轮保存，从第 12 轮显式恢复到第 13 轮，再同目录自动恢复到第 14 轮。最终 896 agent-step、6 次 Critic 更新。核对回放、采集 Actor、温度、优化器、调度进度、Q 标准差和 CPU／CUDA RNG。验证关闭编译，临时产物已清理。 |
+| 2026-12-01 | opengigaflow/rl.py、Codex.md | FastDSAC 按 PPO 的训练采集 score 保存最佳评估权重，保留一个 best 模型。续训继承最佳分数，跨目录恢复时继承已有权重。 | RTX 4060 真实 Drive 短跑，使用固定的日志输入验证缺分、持平、回落和刷新。第 8 轮首次保存，第 12、13 轮未替换，第 14 轮刷新。核对统一评估配置可识别最佳权重，临时产物已清理。 |
+| 2026-12-01 | opengigaflow/fast_dsac.py、rl.py、FastDSAC 配置 | 增加默认关闭的槽内 PER 与 Critic 损失加权。三支共用优先批，复用 Critic 前向的双 Q 残差更新优先级。保存并恢复回放优先级和 beta 进度。 | CPU 核对抽样概率、权重和重复索引回写。固定 Critic 参数后，对照确认权重仅改变 Critic 损失，网络前向次数一致。RTX 4060 上真实 Drive 通过均匀回放、PER 与续训，续训累计 896 agent-step、6 次 Critic 更新。默认编译路径完成 768 agent-step、2 次 Critic 和 1 次 Actor 更新。临时训练产物已清理。 |

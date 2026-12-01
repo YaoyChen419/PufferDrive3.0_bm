@@ -17,6 +17,8 @@ classifiers=[
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
+fastdsac = ["tensordict>=0.7.2"]
+swanlab = ["swanlab>=0.9.0"]
 test = [
     'pytest',
 ]

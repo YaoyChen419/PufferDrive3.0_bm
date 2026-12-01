@@ -76,6 +76,7 @@ from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME  # noqa: E402
 # assumes the op was built with its CUDA kernel whenever torch finds a CUDA / HIP toolkit at import (as setup.py does)
 ADVANTAGE_CUDA = bool(CUDA_HOME or ROCM_HOME)
 TRAINER_STATE_VERSION = 2
+FASTDSAC_TRAINER_STATE_VERSION = 1
 HIDDEN_DASHBOARD_METRICS = {
     "comfort_score",
     "driving_direction_score",
@@ -141,7 +142,135 @@ def logits_to_float(logits):
     return logits.float()
 
 
-class PPOTrainer:
+def accumulate_training_infos(metric_sums, infos):
+    for info in infos:
+        weight = float(info.get(opengigaflow.utils.EPISODE_COUNT_KEY, 1.0)) if isinstance(info, dict) else 1.0
+        for key, value in opengigaflow.unroll_nested_dict(info):
+            opengigaflow.utils.accumulate_environment_metric(metric_sums, key, value, weight)
+
+
+class TrainingDashboard:
+    progress_label = "Epoch"
+    performance_rows = (
+        ("Evaluate", "eval"),
+        ("  Forward", "eval_forward"),
+        ("  Env", "env"),
+        ("  Copy", "eval_copy"),
+        ("  Misc", "eval_misc"),
+        ("Train", "train"),
+        ("  Forward", "train_forward"),
+        ("  Learn", "learn"),
+        ("  Copy", "train_copy"),
+        ("  Misc", "train_misc"),
+    )
+
+    @property
+    def uptime(self):
+        return time.time() - self.start_time
+
+    @property
+    def sps(self):
+        if self.global_step == self.last_log_step:
+            return 0
+
+        return (self.global_step - self.last_log_step) / (time.time() - self.last_log_time)
+
+    def print_dashboard(self, clear=False):
+        config = self.config
+        sps = dist_sum(self.sps, config["device"])
+        agent_steps = dist_sum(self.global_step, config["device"])
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return
+
+        profile = self.profile
+        console = Console()
+        dashboard = Table(box=rich.box.ROUNDED, expand=True, show_header=False, border_style="bright_cyan")
+        table = Table(box=None, expand=True, show_header=False)
+        dashboard.add_row(table)
+
+        table.add_column(justify="left", width=30)
+        table.add_column(justify="center", width=12)
+        table.add_column(justify="center", width=12)
+        table.add_column(justify="center", width=13)
+        table.add_column(justify="right", width=13)
+
+        table.add_row(
+            f"{TITLE_COLOR}OpenGigaFlow",
+            f"{LABEL_COLOR}CPU: {VALUE_COLOR}{np.mean(self.utilization.cpu_util):.1f}{UNIT_COLOR}%",
+            f"{LABEL_COLOR}GPU: {VALUE_COLOR}{np.mean(self.utilization.gpu_util):.1f}{UNIT_COLOR}%",
+            f"{LABEL_COLOR}DRAM: {VALUE_COLOR}{np.mean(self.utilization.cpu_mem):.1f}{UNIT_COLOR}%",
+            f"{LABEL_COLOR}VRAM: {VALUE_COLOR}{np.mean(self.utilization.gpu_mem):.1f}{UNIT_COLOR}%",
+        )
+
+        summary = Table(box=None, expand=True)
+        remaining = f"{VALUE_COLOR}A hair past a freckle{UNIT_COLOR}"
+        if sps != 0:
+            # total_timesteps is this rank's share; agent_steps and sps are summed over the ranks
+            world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+            remaining = duration((config["total_timesteps"] * world_size - agent_steps) / sps)
+
+        summary.add_column(f"{LABEL_COLOR}Summary", justify="left", vertical="top", width=10)
+        summary.add_column(f"{LABEL_COLOR}Value", justify="right", vertical="top", width=14)
+        summary.add_row(f"{VALUE_COLOR}Env", f"{VALUE_COLOR}{config['env']}")
+        summary.add_row(f"{VALUE_COLOR}Params", abbreviate(self.model_size))
+        summary.add_row(f"{VALUE_COLOR}Steps", abbreviate(agent_steps))
+        summary.add_row(f"{VALUE_COLOR}SPS", abbreviate(sps))
+        summary.add_row(f"{VALUE_COLOR}{self.progress_label}", f"{VALUE_COLOR}{self.epoch}")
+        summary.add_row(f"{VALUE_COLOR}Uptime", duration(self.uptime))
+        summary.add_row(f"{VALUE_COLOR}Remaining", remaining)
+
+        delta = profile.eval["buffer"] + profile.train["buffer"]
+        performance = Table(box=None, expand=True, show_header=False)
+        performance.add_column(f"{LABEL_COLOR}Performance", justify="left", width=10)
+        performance.add_column(f"{LABEL_COLOR}Time", justify="right", width=8)
+        performance.add_column(f"{LABEL_COLOR}%", justify="right", width=4)
+        for label, key in self.performance_rows:
+            color = VALUE_COLOR if label.startswith(" ") else TITLE_COLOR
+            performance.add_row(*fmt_perf(label, color, delta, getattr(profile, key)))
+
+        losses_table = Table(box=None, expand=True)
+        losses_table.add_column(f"{LABEL_COLOR}Losses", justify="left", width=16)
+        losses_table.add_column(f"{LABEL_COLOR}Value", justify="right", width=8)
+        for metric, value in self.losses.items():
+            losses_table.add_row(f"{VALUE_COLOR}{metric}", f"{VALUE_COLOR}{value:.3f}")
+
+        monitor = Table(box=None, expand=True, pad_edge=False)
+        monitor.add_row(summary, performance, losses_table)
+        dashboard.add_row(monitor)
+
+        table = Table(box=None, expand=True, pad_edge=False)
+        dashboard.add_row(table)
+        left = Table(box=None, expand=True)
+        right = Table(box=None, expand=True)
+        table.add_row(left, right)
+        for user_stats_table in (left, right):
+            user_stats_table.add_column(f"{LABEL_COLOR}User Stats", justify="left", width=20)
+            user_stats_table.add_column(f"{LABEL_COLOR}Value", justify="right", width=10)
+
+        if self.stats:
+            self.last_stats = self.stats
+
+        shown_count = 0
+        for metric, value in (self.stats or self.last_stats).items():
+            if metric in HIDDEN_DASHBOARD_METRICS or not math.isfinite(value):
+                continue
+            stats_half = left if shown_count % 2 == 0 else right
+            stats_half.add_row(f"{VALUE_COLOR}{metric}", f"{VALUE_COLOR}{value:.3f}")
+            shown_count += 1
+            if shown_count == MAX_DASHBOARD_USER_STATS:
+                break
+
+        if clear:
+            console.clear()
+
+        with console.capture() as capture:
+            console.print(dashboard)
+
+        print("\033[0;0H" + capture.get())
+
+
+
+class PPOTrainer(TrainingDashboard):
     def __init__(self, config, vecenv, policy, logger=None):
         allow_tf32 = config["tf32"]
         torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
@@ -323,17 +452,6 @@ class PPOTrainer:
         restore_rng_state(state["rng_state"])
         print(f"Resumed training from {path}: epoch={self.epoch}, global_step={self.global_step}")
 
-    @property
-    def uptime(self):
-        return time.time() - self.start_time
-
-    @property
-    def sps(self):
-        if self.global_step == self.last_log_step:
-            return 0
-
-        return (self.global_step - self.last_log_step) / (time.time() - self.last_log_time)
-
     def evaluate(self):
         rollout_start_time = time.perf_counter()
         profile = self.profile
@@ -402,11 +520,7 @@ class PPOTrainer:
                     full_rows += num_full
 
             profile("eval_misc", epoch)
-            for i in info:
-                # every completed episode counts once: weight each env log by its episode count
-                weight = float(i.get(opengigaflow.utils.EPISODE_COUNT_KEY, 1.0)) if isinstance(i, dict) else 1.0
-                for k, v in opengigaflow.unroll_nested_dict(i):
-                    opengigaflow.utils.accumulate_environment_metric(self.env_metric_sums, k, v, weight)
+            accumulate_training_infos(self.env_metric_sums, info)
 
             profile("env", epoch)
 
@@ -414,10 +528,10 @@ class PPOTrainer:
                 cont_action = cont_action.cpu().numpy()
                 self.vecenv.send(cont_action)
             else:
-                action = action.cpu().numpy()
-                if isinstance(logits, torch.distributions.Normal):
-                    action = np.clip(action, self.vecenv.action_space.low, self.vecenv.action_space.high)
-                self.vecenv.send(action)
+                control = opengigaflow.pytorch.clip_continuous_actions(
+                    action.float().cpu().numpy(), self.vecenv.single_action_space
+                )
+                self.vecenv.send(control)
 
         profile("eval_misc", epoch)
         if hasattr(self.vecenv, "release_driver_thread"):
@@ -801,107 +915,6 @@ class PPOTrainer:
 
         return model_path
 
-    def print_dashboard(self, clear=False):
-        config = self.config
-        sps = dist_sum(self.sps, config["device"])
-        agent_steps = dist_sum(self.global_step, config["device"])
-        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
-            return
-
-        profile = self.profile
-        console = Console()
-        dashboard = Table(box=rich.box.ROUNDED, expand=True, show_header=False, border_style="bright_cyan")
-        table = Table(box=None, expand=True, show_header=False)
-        dashboard.add_row(table)
-
-        table.add_column(justify="left", width=30)
-        table.add_column(justify="center", width=12)
-        table.add_column(justify="center", width=12)
-        table.add_column(justify="center", width=13)
-        table.add_column(justify="right", width=13)
-
-        table.add_row(
-            f"{TITLE_COLOR}OpenGigaFlow",
-            f"{LABEL_COLOR}CPU: {VALUE_COLOR}{np.mean(self.utilization.cpu_util):.1f}{UNIT_COLOR}%",
-            f"{LABEL_COLOR}GPU: {VALUE_COLOR}{np.mean(self.utilization.gpu_util):.1f}{UNIT_COLOR}%",
-            f"{LABEL_COLOR}DRAM: {VALUE_COLOR}{np.mean(self.utilization.cpu_mem):.1f}{UNIT_COLOR}%",
-            f"{LABEL_COLOR}VRAM: {VALUE_COLOR}{np.mean(self.utilization.gpu_mem):.1f}{UNIT_COLOR}%",
-        )
-
-        summary = Table(box=None, expand=True)
-        remaining = f"{VALUE_COLOR}A hair past a freckle{UNIT_COLOR}"
-        if sps != 0:
-            # total_timesteps is this rank's share; agent_steps and sps are summed over the ranks
-            world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
-            remaining = duration((config["total_timesteps"] * world_size - agent_steps) / sps)
-
-        summary.add_column(f"{LABEL_COLOR}Summary", justify="left", vertical="top", width=10)
-        summary.add_column(f"{LABEL_COLOR}Value", justify="right", vertical="top", width=14)
-        summary.add_row(f"{VALUE_COLOR}Env", f"{VALUE_COLOR}{config['env']}")
-        summary.add_row(f"{VALUE_COLOR}Params", abbreviate(self.model_size))
-        summary.add_row(f"{VALUE_COLOR}Steps", abbreviate(agent_steps))
-        summary.add_row(f"{VALUE_COLOR}SPS", abbreviate(sps))
-        summary.add_row(f"{VALUE_COLOR}Epoch", f"{VALUE_COLOR}{self.epoch}")
-        summary.add_row(f"{VALUE_COLOR}Uptime", duration(self.uptime))
-        summary.add_row(f"{VALUE_COLOR}Remaining", remaining)
-
-        delta = profile.eval["buffer"] + profile.train["buffer"]
-        performance = Table(box=None, expand=True, show_header=False)
-        performance.add_column(f"{LABEL_COLOR}Performance", justify="left", width=10)
-        performance.add_column(f"{LABEL_COLOR}Time", justify="right", width=8)
-        performance.add_column(f"{LABEL_COLOR}%", justify="right", width=4)
-        performance.add_row(*fmt_perf("Evaluate", TITLE_COLOR, delta, profile.eval))
-        performance.add_row(*fmt_perf("  Forward", VALUE_COLOR, delta, profile.eval_forward))
-        performance.add_row(*fmt_perf("  Env", VALUE_COLOR, delta, profile.env))
-        performance.add_row(*fmt_perf("  Copy", VALUE_COLOR, delta, profile.eval_copy))
-        performance.add_row(*fmt_perf("  Misc", VALUE_COLOR, delta, profile.eval_misc))
-        performance.add_row(*fmt_perf("Train", TITLE_COLOR, delta, profile.train))
-        performance.add_row(*fmt_perf("  Forward", VALUE_COLOR, delta, profile.train_forward))
-        performance.add_row(*fmt_perf("  Learn", VALUE_COLOR, delta, profile.learn))
-        performance.add_row(*fmt_perf("  Copy", VALUE_COLOR, delta, profile.train_copy))
-        performance.add_row(*fmt_perf("  Misc", VALUE_COLOR, delta, profile.train_misc))
-
-        losses_table = Table(box=None, expand=True)
-        losses_table.add_column(f"{LABEL_COLOR}Losses", justify="left", width=16)
-        losses_table.add_column(f"{LABEL_COLOR}Value", justify="right", width=8)
-        for metric, value in self.losses.items():
-            losses_table.add_row(f"{VALUE_COLOR}{metric}", f"{VALUE_COLOR}{value:.3f}")
-
-        monitor = Table(box=None, expand=True, pad_edge=False)
-        monitor.add_row(summary, performance, losses_table)
-        dashboard.add_row(monitor)
-
-        table = Table(box=None, expand=True, pad_edge=False)
-        dashboard.add_row(table)
-        left = Table(box=None, expand=True)
-        right = Table(box=None, expand=True)
-        table.add_row(left, right)
-        for user_stats_table in (left, right):
-            user_stats_table.add_column(f"{LABEL_COLOR}User Stats", justify="left", width=20)
-            user_stats_table.add_column(f"{LABEL_COLOR}Value", justify="right", width=10)
-
-        if self.stats:
-            self.last_stats = self.stats
-
-        shown_count = 0
-        for metric, value in (self.stats or self.last_stats).items():
-            if metric in HIDDEN_DASHBOARD_METRICS or not math.isfinite(value):
-                continue
-            stats_half = left if shown_count % 2 == 0 else right
-            stats_half.add_row(f"{VALUE_COLOR}{metric}", f"{VALUE_COLOR}{value:.3f}")
-            shown_count += 1
-            if shown_count == MAX_DASHBOARD_USER_STATS:
-                break
-
-        if clear:
-            console.clear()
-
-        with console.capture() as capture:
-            console.print(dashboard)
-
-        print("\033[0;0H" + capture.get())
-
-
 def compute_puff_advantage(values, rewards, terminals, gamma, gae_lambda):
     """GAE advantages; CPU fallback when torch finds no CUDA / HIP toolkit at import (ADVANTAGE_CUDA false)."""
     device = values.device
@@ -1125,6 +1138,32 @@ class WandbLogger:
         self.wandb.finish()
 
 
+class SwanLabLogger:
+    def __init__(self, args):
+        import swanlab
+
+        self.swanlab = swanlab
+        self.run_id = args["run_name"]
+        swanlab.init(
+            id=self.run_id,
+            experiment_name=self.run_id,
+            project=args["swanlab_project"],
+            group=args["swanlab_group"],
+            resume="allow",
+            config=args,
+            tags=[args["tag"]] if args["tag"] is not None else [],
+        )
+
+    def log(self, logs, step):
+        self.swanlab.log(logs, step=step)
+
+    def log_config(self, values):
+        self.swanlab.config.update(values)
+
+    def close(self, model_path):
+        self.swanlab.finish()
+
+
 class TensorBoardLogger:
     def __init__(self, run_id, experiment_dir):
         try:
@@ -1167,6 +1206,20 @@ class TensorBoardMirror:
     def close(self, model_path):
         self.tensorboard_logger.close(model_path)
         self.remote_logger.close(model_path)
+
+
+def make_training_logger(args, logger=None):
+    # if args["wandb"]:
+    #     logger = WandbLogger(args)
+    if args["swanlab"]:
+        logger = SwanLabLogger(args)
+    if args["tb"]:
+        tensorboard_logger = TensorBoardLogger(
+            run_id=args["run_name"],
+            experiment_dir=args["train"]["data_dir"],
+        )
+        logger = TensorBoardMirror(logger, tensorboard_logger) if args["swanlab"] else tensorboard_logger
+    return logger
 
 
 def _get_git_metadata():
@@ -1281,8 +1334,429 @@ def bind_process_to_gpu_numa_node(device_index, local_devices=None):
     return bool(share_cpus)
 
 
+class FastDSACCollector:
+    def __init__(self, vecenv, device):
+        self.vecenv = vecenv
+        self.device = torch.device(device)
+        self.action_space = vecenv.single_action_space
+        if len(self.action_space.shape) != 1 or not np.issubdtype(self.action_space.dtype, np.floating):
+            raise opengigaflow.APIUsageError("FastDSAC requires a continuous action space")
+        if not hasattr(self.action_space, "low") or not hasattr(self.action_space, "high"):
+            raise opengigaflow.APIUsageError("FastDSAC requires bounded actions")
+
+        self.pending = np.zeros(vecenv.num_agents, dtype=np.bool_)
+        self.previous_observations = torch.empty(
+            (vecenv.num_agents, *vecenv.single_observation_space.shape), dtype=torch.float32, device=self.device
+        )
+        self.previous_actions = torch.empty(
+            (vecenv.num_agents, *self.action_space.shape), dtype=torch.float32, device=self.device
+        )
+
+    def reset(self, seed):
+        self.vecenv.async_reset(seed)
+        self.pending.fill(False)
+
+    def receive(self):
+        from tensordict import TensorDict
+
+        observations, rewards, terminals, truncations, infos, agent_ids, masks = self.vecenv.recv()
+        self.observations = torch.tensor(observations, dtype=torch.float32, device=self.device)
+        self.agent_ids = np.array(agent_ids, copy=True)
+        self.action_masks = np.array(masks, dtype=np.bool_, copy=True)
+
+        rows = np.flatnonzero(self.pending[self.agent_ids])
+        transition_ids = self.agent_ids[rows]
+        terminal = np.asarray(terminals[rows], dtype=np.bool_)
+        truncated = np.asarray(truncations[rows], dtype=np.bool_)
+        transitions = TensorDict(
+            {
+                "observations": self.previous_observations[transition_ids],
+                "actions": self.previous_actions[transition_ids],
+                "next": {
+                    "observations": self.observations[rows],
+                    "rewards": torch.as_tensor(rewards[rows], dtype=torch.float32, device=self.device),
+                    "dones": torch.as_tensor(terminal | truncated, dtype=torch.long, device=self.device),
+                    "truncations": torch.as_tensor(truncated & ~terminal, dtype=torch.long, device=self.device),
+                },
+            },
+            batch_size=[transition_ids.size],
+            device=self.device,
+        )
+        self.pending[self.agent_ids] = False
+        return self.observations, transition_ids, transitions, infos
+
+    def send(self, actions):
+        expected_shape = (self.agent_ids.size, *self.action_space.shape)
+        if actions.shape != expected_shape:
+            raise opengigaflow.APIUsageError(f"FastDSAC action shape {tuple(actions.shape)} must be {expected_shape}")
+
+        sent_actions = opengigaflow.pytorch.clip_continuous_actions(
+            actions.detach().float().cpu().numpy(), self.action_space
+        )
+        self.vecenv.send(sent_actions)
+
+        valid_ids = self.agent_ids[self.action_masks]
+        self.previous_observations[valid_ids] = self.observations[self.action_masks]
+        self.previous_actions[valid_ids] = torch.as_tensor(
+            sent_actions[self.action_masks], dtype=torch.float32, device=self.device
+        )
+        self.pending[self.agent_ids] = self.action_masks
+
+
+def send_fastdsac_actions(collector, learner, observations):
+    with torch.no_grad(), torch.amp.autocast(
+        device_type=learner.amp_device_type, dtype=learner.amp_dtype, enabled=learner.amp_enabled
+    ):
+        actions, _ = learner.policy(learner.normalize_obs(observations))
+    collector.send(actions)
+
+
+class FastDSACMonitor(TrainingDashboard):
+    progress_label = "Round"
+    performance_rows = (("Collect", "eval"), ("Train", "train"))
+
+    def __init__(self, args, collector, learner, logger):
+        self.config = dict(
+            args["train"], env=ENV_NAME, total_timesteps=learner.args.total_timesteps * collector.vecenv.num_agents
+        )
+        self.logger = logger
+        self.optimizers = {
+            "actor": learner.actor_optimizer,
+            "critic": learner.q_optimizer,
+            "alpha": learner.alpha_optimizer,
+        }
+        self.model_size = sum(
+            parameter.numel()
+            for model in (learner.actor, learner.qnet)
+            for parameter in model.parameters()
+            if parameter.requires_grad
+        )
+        self.epoch = self.global_step = self.last_log_step = self.last_updates = 0
+        self.start_time = self.last_log_time = time.time()
+        self.profile = Profile()
+        self.utilization = Utilization()
+        self.env_metric_sums = {}
+        self.stats = {}
+        self.last_stats = {}
+        self.best_score = -float("inf")
+        self.losses = {}
+
+    def report(self, collection_round, stats, *, final=False):
+        self.epoch = collection_round
+        self.global_step = stats["agent_steps"]
+        if not final and time.time() <= self.last_log_time + LOG_INTERVAL_SECONDS:
+            return
+
+        self.stats = opengigaflow.utils.finalize_environment_metrics(self.env_metric_sums)
+        self.env_metric_sums.clear()
+        self.losses = {}
+        if stats["updates"] > self.last_updates:
+            self.losses = {key: float(value) for key, value in stats["losses"].items()}
+            self.last_updates = stats["updates"]
+
+        logs = {
+            "SPS": self.sps,
+            **{f"environment/{key}": value for key, value in self.stats.items() if key not in UNCHARTED_WINDOW_SUM_METRICS},
+            **{f"losses/fastdsac/{key}": value for key, value in self.losses.items()},
+            **{f"learning_rate/{name}": optimizer.param_groups[0]["lr"] for name, optimizer in self.optimizers.items()},
+            "fastdsac/collection_round": collection_round,
+            "fastdsac/valid_transitions": int(stats["valid_transitions"]),
+            "fastdsac/sampled_transitions": stats["sampled_transitions"],
+            "fastdsac/critic_updates": stats["updates"],
+        }
+        if "per_beta" in stats:
+            logs["fastdsac/per_beta"] = stats["per_beta"]
+        self.logger.log(logs, self.global_step)
+        self.print_dashboard()
+        self.last_log_step = self.global_step
+        self.last_log_time = time.time()
+        self.profile.clear()
+
+
+FASTDSAC_OPTIMIZERS = ("actor_optimizer", "q_optimizer", "alpha_optimizer")
+FASTDSAC_SCHEDULERS = ("actor_scheduler", "q_scheduler", "alpha_scheduler")
+FASTDSAC_BEST_MODEL_PATH = os.path.join("best_models", "best_fastdsac_model.pt")
+
+
+def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, monitor):
+    from dataclasses import asdict
+
+    run_dir = args["train"]["data_dir"]
+    models_dir = os.path.join(run_dir, "models")
+    os.makedirs(models_dir, exist_ok=True)
+    model = {
+        "actor": learner.actor.state_dict(),
+        "critic": learner.qnet.state_dict(),
+        "target_critic": learner.qnet_target.state_dict(),
+        "log_alpha": learner.log_alpha.detach(),
+        "config": args,
+        "fastdsac_args": asdict(learner.args),
+        "stats": {**stats, "losses": {name: float(value) for name, value in stats["losses"].items()}},
+    }
+    current_score = monitor.last_stats.get("score", -float("inf"))
+    new_best = current_score > monitor.best_score
+    state = {
+        "best_score": current_score if new_best else monitor.best_score,
+        "fastdsac_state_version": FASTDSAC_TRAINER_STATE_VERSION,
+        "collection_round": collection_round,
+        "model": model,
+        "optimizers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_OPTIMIZERS},
+        "schedulers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_SCHEDULERS},
+        "scaler": learner.scaler.state_dict(),
+        "meanstd": {name: learner.meanstd.get(name) for name in ("mean_std1", "mean_std2")},
+        "replay": replay.checkpoint_state(),
+        "rng_state": capture_rng_state(),
+    }
+    model_path = os.path.join(models_dir, "fastdsac_model.pt")
+    state_path = os.path.join(run_dir, "trainer_state.pt")
+    torch.save(model, model_path + ".tmp")
+    torch.save(state, state_path + ".tmp")
+    if new_best:
+        best_path = os.path.join(run_dir, FASTDSAC_BEST_MODEL_PATH)
+        os.makedirs(os.path.dirname(best_path), exist_ok=True)
+        torch.save({**model, "best_score": current_score}, best_path + ".tmp")
+        os.replace(best_path + ".tmp", best_path)
+        monitor.best_score = current_score
+        print(f"New best FastDSAC model saved at round {collection_round} with score {current_score:.4f}")
+    os.replace(state_path + ".tmp", state_path)
+    os.replace(model_path + ".tmp", model_path)
+    return model_path
+
+
+def restore_fastdsac_checkpoint(state, learner, replay, args):
+    from dataclasses import asdict
+
+    model = state["model"]
+    if model["fastdsac_args"] != asdict(learner.args):
+        raise opengigaflow.APIUsageError("FastDSAC resume requires matching learner settings, including total_timesteps")
+    for section in ("env", "vec", "policy"):
+        if model["config"][section] != args[section]:
+            raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved {section} configuration")
+
+    per = args["fastdsac"]["per"]
+    saved_per = model["config"].get("fastdsac", {}).get("per", {"enabled": False})
+    if per["enabled"] != saved_per["enabled"] or (per["enabled"] and per != saved_per):
+        raise opengigaflow.APIUsageError("FastDSAC resume requires matching PER settings")
+
+    opengigaflow.pytorch.load_policy_weights(learner.actor, model["actor"])
+    opengigaflow.pytorch.load_policy_weights(learner.qnet, model["critic"])
+    opengigaflow.pytorch.load_policy_weights(learner.qnet_target, model["target_critic"])
+    with torch.no_grad():
+        learner.log_alpha.copy_(model["log_alpha"])
+
+    for name, optimizer_state in state["optimizers"].items():
+        for group in optimizer_state["param_groups"]:
+            for key in ("lr", "initial_lr"):
+                if isinstance(group.get(key), torch.Tensor):
+                    group[key] = group[key].to(learner.device)
+        getattr(learner, name).load_state_dict(optimizer_state)
+
+    for name, scheduler_state in state["schedulers"].items():
+        for key in ("base_lrs", "_last_lr"):
+            scheduler_state[key] = [
+                value.to(learner.device) if isinstance(value, torch.Tensor) else value for value in scheduler_state[key]
+            ]
+        if isinstance(scheduler_state["eta_min"], torch.Tensor):
+            scheduler_state["eta_min"] = scheduler_state["eta_min"].to(learner.device)
+        getattr(learner, name).load_state_dict(scheduler_state)
+    learner.scaler.load_state_dict(state["scaler"])
+    for name, value in state["meanstd"].items():
+        if value is not None:
+            learner.meanstd[name] = value.to(learner.device)
+    replay.restore_checkpoint_state(state["replay"])
+    restore_rng_state(state["rng_state"])
+    return state["collection_round"], model["stats"]
+
+
+def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_round, stats):
+    args = learner.args
+    if args.num_steps != 1 or learner.asymmetric_obs or learner.update_stats is not None:
+        raise opengigaflow.APIUsageError(
+            "FastDSAC Drive collection requires symmetric observations, one-step TD and disabled reward normalization"
+        )
+
+    num_agents = collector.vecenv.num_agents
+    groups = num_agents // collector.vecenv.agents_per_batch
+    samples_per_agent = max(1, args.batch_size // num_agents)
+    per = config["fastdsac"]["per"]
+    priority_feedback = replay.update_priorities if per["enabled"] else None
+    if start_round == stop_round:
+        return
+
+    collector.reset(config["vec"]["seed"])
+    for round_index in range(start_round, stop_round + 1):
+        if collector.device.type == "cuda":
+            torch.compiler.cudagraph_mark_step_begin()
+
+        if round_index > start_round:
+            monitor.profile("eval", round_index - 1)
+        for _ in range(groups):
+            observations, ids, transitions, infos = collector.receive()
+            accumulate_training_infos(monitor.env_metric_sums, infos)
+            if ids.size:
+                replay.extend(ids, transitions)
+                stats["valid_transitions"] += ids.size
+            send_fastdsac_actions(collector, learner, observations)
+
+        if round_index > start_round:
+            global_step = round_index - 1
+            monitor.profile("train", global_step)
+            stats["agent_steps"] += num_agents
+            if global_step > args.learning_starts and stats["valid_transitions"]:
+                logs = None
+                if priority_feedback is not None:
+                    stats["per_beta"] = per["beta0"] + (1.0 - per["beta0"]) * round_index / args.total_timesteps
+                for update_index in range(args.num_updates):
+                    if priority_feedback is None:
+                        batch = replay.sample(samples_per_agent)
+                    else:
+                        batch = replay.sample(samples_per_agent, stats["per_beta"])
+                    stats["sampled_transitions"] += batch.batch_size[0]
+                    logs = learner.update(batch, global_step, update_index, logs, priority_feedback=priority_feedback)
+                    stats["updates"] += 1
+                stats["losses"] = logs
+            learner.step_schedulers()
+            if monitor.profile.stack:
+                monitor.profile.end()
+            monitor.report(round_index, stats, final=round_index == stop_round)
+            if round_index < stop_round and round_index % config["train"]["checkpoint_interval"] == 0:
+                save_fastdsac_checkpoint(config, learner, replay, round_index, stats, monitor)
+
+
+def train_fastdsac(args, logger=None):
+    from dataclasses import asdict, replace
+
+    from opengigaflow.fast_dsac import BaseArgs, FastDSACReplay, PrioritizedFastDSACReplay
+
+    args = normalize_opengigaflow_config(args, "FastDSAC training")
+    validate_opengigaflow_config(args, "FastDSAC training")
+    validate_opengigaflow_resources(args, "FastDSAC training")
+    if int(os.environ.get("WORLD_SIZE", 1)) != 1:
+        raise opengigaflow.APIUsageError("FastDSAC training currently supports one process")
+    if args["load_model_path"]:
+        raise opengigaflow.APIUsageError("Use train.resume_state_path to resume FastDSAC training")
+
+    train_config = args["train"]
+    run_dir = train_config["data_dir"]
+    resume_path = train_config["resume_state_path"]
+    if not resume_path:
+        local_state = os.path.join(run_dir, "trainer_state.pt")
+        if os.path.isfile(local_state):
+            resume_path = local_state
+    state = None
+    if resume_path:
+        state = torch.load(resume_path, map_location="cpu", weights_only=False, mmap=True)
+        if not isinstance(state, dict) or state.get("fastdsac_state_version") != FASTDSAC_TRAINER_STATE_VERSION:
+            raise opengigaflow.APIUsageError(f"Not a supported FastDSAC trainer state: {resume_path}")
+
+    device = torch_device(train_config["device"])
+    seed = train_config["seed"]
+    if seed is None:
+        seed = state["model"]["fastdsac_args"]["seed"] if state is not None else time.time_ns()
+    torch.manual_seed(seed)
+    vecenv = load_env(args)
+    monitor = None
+    model_path = None
+    try:
+        collector = FastDSACCollector(vecenv, device)
+        defaults = BaseArgs()
+        fastdsac_config = args["fastdsac"]
+        per = fastdsac_config["per"]
+        overrides = {
+            key: fastdsac_config[key]
+            for key in ("total_timesteps", "batch_size", "buffer_size")
+            if fastdsac_config[key] is not None
+        }
+        learner_args = replace(
+            defaults,
+            **overrides,
+            num_envs=vecenv.num_agents,
+            seed=seed,
+            cuda=is_cuda_device(device),
+            amp=train_config["precision"] == "bfloat16",
+            compile=train_config["compile"],
+            obs_normalization=False,
+            use_grad_norm_clipping=True,
+            max_grad_norm=train_config["max_grad_norm"],
+        )
+
+        n_obs = vecenv.single_observation_space.shape[0]
+        n_act = vecenv.single_action_space.shape[0]
+        float_bytes = torch.finfo(torch.float32).bits // 8
+        flag_bytes = torch.iinfo(torch.int64).bits // 8
+        replay_bytes = vecenv.num_agents * (
+            learner_args.buffer_size * ((2 * n_obs + n_act + 1) * float_bytes + 2 * flag_bytes) + 2 * flag_bytes
+        )
+        if per["enabled"]:
+            replay_bytes += (vecenv.num_agents * learner_args.buffer_size + 1) * float_bytes
+        free_bytes = torch.cuda.mem_get_info(device)[0] if is_cuda_device(device) else psutil.virtual_memory().available
+        if replay_bytes >= free_bytes:
+            raise opengigaflow.APIUsageError(
+                f"FastDSAC replay requires {replay_bytes / 2**30:.2f} GiB, "
+                f"only {free_bytes / 2**30:.2f} GiB are free. Set fastdsac.buffer_size."
+            )
+
+        learner = drive_torch.build_fastdsac_drive(vecenv.driver_env, args["policy"], learner_args, device)
+        replay_args = (vecenv.num_agents, learner_args.buffer_size, n_obs, n_act, device)
+        replay = PrioritizedFastDSACReplay(*replay_args, per=per) if per["enabled"] else FastDSACReplay(*replay_args)
+        start_round = 0
+        best_score = -float("inf")
+        stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={})
+        if state is not None:
+            start_round, stats = restore_fastdsac_checkpoint(state, learner, replay, args)
+            best_score = state.get("best_score", best_score)
+            del state
+            saved_best = os.path.join(os.path.dirname(os.path.abspath(resume_path)), FASTDSAC_BEST_MODEL_PATH)
+            if os.path.isfile(saved_best):
+                best_model = torch.load(saved_best, map_location="cpu", weights_only=True, mmap=True)
+                best_score = max(best_score, best_model["best_score"])
+                del best_model
+                best_path = os.path.join(os.path.abspath(run_dir), FASTDSAC_BEST_MODEL_PATH)
+                if saved_best != best_path:
+                    os.makedirs(os.path.dirname(best_path), exist_ok=True)
+                    shutil.copyfile(saved_best, best_path + ".tmp")
+                    os.replace(best_path + ".tmp", best_path)
+            print(f"Resumed FastDSAC from {resume_path}: round={start_round}, agent_steps={stats['agent_steps']}")
+
+        stop_round = learner_args.total_timesteps
+        if train_config["stop_after_epochs"] is not None:
+            stop_round = min(stop_round, start_round + train_config["stop_after_epochs"])
+
+        args["git"] = _get_git_metadata()
+        _save_experiment_config(args, run_dir)
+        logger = make_training_logger(args, logger)
+        logger = logger if logger is not None else NoLogger(args)
+        logger.log_config({"resolved_fastdsac_args": asdict(learner_args)})
+        monitor = FastDSACMonitor(args, collector, learner, logger)
+        monitor.epoch = start_round
+        monitor.global_step = monitor.last_log_step = stats["agent_steps"]
+        monitor.last_updates = stats["updates"]
+        monitor.best_score = best_score
+        monitor.print_dashboard(clear=True)
+        run_fastdsac(collector, replay, learner, monitor, args, start_round, stop_round, stats)
+        stats["losses"] = {name: float(value) for name, value in stats["losses"].items()}
+        print(f"FastDSAC: {stats}")
+
+        latest_model_path = save_fastdsac_checkpoint(args, learner, replay, stop_round, stats, monitor)
+        checkpoint_path = os.path.join(run_dir, "fastdsac_model.pt")
+        shutil.copyfile(latest_model_path, checkpoint_path + ".tmp")
+        os.replace(checkpoint_path + ".tmp", checkpoint_path)
+        model_path = checkpoint_path
+        return stats
+    finally:
+        if monitor is not None:
+            monitor.utilization.stop()
+        try:
+            vecenv.close()
+        finally:
+            if logger is not None:
+                logger.close(model_path)
+
+
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+    if args.get("fastdsac", {}).get("enabled", False):
+        return train_fastdsac(args, logger=logger)
 
     # fine-tuning keeps the checkpoint's network and observation layout; rewards, maps and sim mode are this run's
     if args["load_model_path"]:
@@ -1343,17 +1817,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     # Set before the logger so the run config the logger uploads carries it too.
     args["git"] = _get_git_metadata()
 
-    # only rank 0 owns the run logger; the others get PPOTrainer's NoLogger instead of duplicate wandb runs
+    # Only rank 0 owns the run logger; the other ranks use NoLogger.
     is_rank0 = (not torch.distributed.is_initialized()) or torch.distributed.get_rank() == 0
     if is_rank0:
-        if args["wandb"]:
-            logger = WandbLogger(args)
-        if args["tb"]:
-            tensorboard_logger = TensorBoardLogger(
-                run_id=args["run_name"],
-                experiment_dir=args["train"]["data_dir"],
-            )
-            logger = TensorBoardMirror(logger, tensorboard_logger) if args["wandb"] else tensorboard_logger
+        logger = make_training_logger(args, logger)
 
     train_config = dict(**args["train"], env=env_name, run_name=args["run_name"])
     if torch.distributed.is_initialized():
@@ -1474,7 +1941,7 @@ def eval(
     if report_to_wandb:
         drive_eval_report.load_run_identity(checkpoint_config_path)
     if eval_output_dir is None:
-        run_dir = drive_benchmark.resolve_run_dir(base_args["load_model_path"])
+        run_dir = os.path.dirname(checkpoint_config_path)
         eval_output_dir = os.path.join(run_dir, eval_config["output_dir_name"])
     if eval_output_subdir is None:
         eval_output_subdir = configured_output_subdir or datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1744,10 +2211,9 @@ def _run_eval_rollout(
                     continuous_actions = cont_action.reshape(-1, *vecenv.single_action_space.shape)
                     action = continuous_actions[:agents_per_batch].float().cpu().numpy()
                 else:
-                    raw_action = action[:agents_per_batch].cpu().numpy().reshape(vecenv.action_space.shape)
+                    raw_action = action[:agents_per_batch].float().cpu().numpy().reshape(vecenv.action_space.shape)
                     action = raw_action
-            action = np.clip(action, vecenv.action_space.low, vecenv.action_space.high)
-            _require_finite_eval_batch(action, "policy actions", num_workers, worker_env_kwargs)
+            action = opengigaflow.pytorch.clip_continuous_actions(action, vecenv.single_action_space)
 
             if replay_capture is not None:
                 replay_capture.capture_frame(
@@ -1950,14 +2416,18 @@ def load_env(args, seed=None, pin_workers=False):
 
 def load_policy(args, vecenv):
     device = torch_device(args["train"]["device"])
-    policy_cls = getattr(drive_torch, args["policy_name"])
-    policy = policy_cls(vecenv.driver_env, **args["policy"])
-
-    policy = policy.to(device)
-
     load_path = args["load_model_path"]
-    if load_path is not None:
-        checkpoint = torch.load(load_path, map_location=device)
+    checkpoint = torch.load(load_path, map_location="cpu", weights_only=True) if load_path is not None else None
+    if isinstance(checkpoint, dict) and "fastdsac_args" in checkpoint:
+        from opengigaflow.fast_dsac import BaseArgs
+
+        learner_args = BaseArgs(**checkpoint["fastdsac_args"])
+        actor = drive_torch.build_fastdsac_actor(vecenv.driver_env, args["policy"], learner_args, device)
+        return opengigaflow.pytorch.load_policy_weights(actor, checkpoint["actor"])
+
+    policy_cls = getattr(drive_torch, args["policy_name"])
+    policy = policy_cls(vecenv.driver_env, **args["policy"]).to(device)
+    if checkpoint is not None:
         policy = opengigaflow.pytorch.load_policy_weights(policy, checkpoint)
 
     return policy

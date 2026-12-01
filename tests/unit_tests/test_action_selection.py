@@ -112,10 +112,15 @@ def test_continuous_policy_sample_differs_from_mode():
     assert not torch.allclose(action_sample.reshape(1, 2), loc)
 
 
-def test_mean_rejects_continuous_policy():
-    dist = torch.distributions.Normal(torch.zeros(1, 2), torch.ones(1, 2))
-    with pytest.raises(ValueError):
-        P.sample_logits(dist, action_selection=P.ACTION_SELECT_MEAN, env_continuous=True, policy=_ContinuousPolicy())
+def test_mean_returns_continuous_policy_location():
+    loc = torch.tensor([[0.25, -0.5]])
+    dist = torch.distributions.Normal(loc, torch.ones_like(loc))
+    action, logprob, _, cont = P.sample_logits(
+        dist, action_selection=P.ACTION_SELECT_MEAN, env_continuous=True, policy=_ContinuousPolicy()
+    )
+    torch.testing.assert_close(action, loc)
+    torch.testing.assert_close(logprob, dist.log_prob(loc).sum(1))
+    assert cont is None
 
 
 def test_mean_rejects_discrete_env():
@@ -151,6 +156,7 @@ def test_drive_mean_action_is_exact_in_physical_units():
     from opengigaflow.ocean.drive.drive import Drive as DriveEnv
 
     args = rl.load_config("opengigaflow", overrides=[])
+    args["policy"]["action_type"] = "discrete"
     env = DriveEnv(num_agents=64, map_dir="opengigaflow/resources/carla", num_maps=1, scenario_length=200)
     try:
         policy = ocean_torch.Drive(env, **args["policy"])

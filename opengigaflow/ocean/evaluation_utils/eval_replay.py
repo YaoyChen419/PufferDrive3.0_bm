@@ -76,9 +76,10 @@ class EvalReplayCapture:
         replay_frame = {
             "raw_action": np.asarray(raw_action, dtype=np.float32),
             "clipped_action": np.asarray(action, dtype=np.float32),
-            "value": value[: self.agents_per_batch].detach().reshape(-1).float().cpu().numpy(),
             "entropy": entropy[: self.agents_per_batch].detach().reshape(-1).float().cpu().numpy(),
         }
+        if value is not None:
+            replay_frame["value"] = value[: self.agents_per_batch].detach().reshape(-1).float().cpu().numpy()
         if self.capture_observations:
             replay_frame["obs"] = np.asarray(obs, dtype=np.float16)
         if isinstance(logits, torch.distributions.Normal):

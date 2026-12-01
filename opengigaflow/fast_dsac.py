@@ -1,0 +1,1378 @@
+"""FastDSAC core from luge66/FastDSAC@7c916b430d474ee80df0dc391ddfd1c90c50bbe0."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Protocol
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from tensordict import TensorDict, from_module
+from torch.amp import GradScaler, autocast
+from torch.distributions import Independent, Normal
+
+
+class GaussDistribution:
+
+    def __init__(self, mean, std, device):
+        self.mean = mean
+        self.std = std
+        self.gauss_distribution = Independent(
+            base_distribution=Normal(self.mean, self.std), reinterpreted_batch_ndims=1
+        )
+        self.device = device
+        self.act_high_lim = torch.tensor([1.0]).to(device)
+        self.act_low_lim = torch.tensor([-1.0]).to(device)
+
+    def sample(self):
+        action = self.gauss_distribution.sample()
+        log_prob = self.gauss_distribution.log_prob(action)
+        return (action, log_prob)
+
+    def rsample(self):
+        action = self.gauss_distribution.rsample()
+        log_prob = self.gauss_distribution.log_prob(action)
+        return (action, log_prob)
+
+    def rsample_target(self, clip):
+        clip = torch.tensor([clip], dtype=torch.float32).to(self.device)
+        action = self.gauss_distribution.rsample()
+        action_limited = self.mean + clip * torch.tanh(action - self.mean)
+        log_prob = self.gauss_distribution.log_prob(action) + (
+            2 * (action - self.mean)
+            + 2 * F.softplus(-2 * (action - self.mean))
+            - torch.log(torch.tensor(4.0, dtype=torch.float32))
+            - torch.log(clip)
+        ).sum(-1)
+        return action_limited, log_prob
+
+    def log_prob(self, action) -> torch.Tensor:
+        log_prob = self.gauss_distribution.log_prob(action)
+        return log_prob
+
+    def entropy(self):
+        return self.gauss_distribution.entropy()
+
+    def mode(self):
+        return torch.clamp(self.mean, self.act_low_lim, self.act_high_lim)
+
+    def kl_divergence(self, other: "GaussDistribution") -> torch.Tensor:
+        return torch.distributions.kl.kl_divergence(
+            self.gauss_distribution, other.gauss_distribution
+        )
+
+
+class GaussianQNetwork(nn.Module):
+
+    def __init__(
+        self,
+        n_obs: int,
+        n_act: int,
+        hidden_dim: int,
+        v_min: float,
+        v_max: float,
+        device: torch.device = None,
+    ):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_obs + n_act, hidden_dim, device=device),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim // 2, device=device),
+            nn.GELU(),
+        )
+        self.mu = nn.Sequential(
+            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 4, 1, device=device),
+        )
+        self.std = nn.Sequential(
+            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 4, 1, device=device),
+        )
+        self.v_min = v_min
+        self.v_max = v_max
+
+    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([obs, actions], 1)
+        x = self.net(x)
+        mu = self.mu(x)
+        mu = torch.clamp(mu, self.v_min, self.v_max)
+        std = self.std(x)
+        std = torch.nn.functional.softplus(std)
+        return (mu.squeeze(-1), std.squeeze(-1))
+
+
+class Critic(nn.Module):
+
+    def __init__(
+        self,
+        n_obs: int,
+        n_act: int,
+        hidden_dim: int,
+        v_min: float,
+        v_max: float,
+        device: torch.device = None,
+    ):
+        super().__init__()
+        self.qnet1 = GaussianQNetwork(
+            n_obs=n_obs,
+            n_act=n_act,
+            hidden_dim=hidden_dim,
+            v_min=v_min,
+            v_max=v_max,
+            device=device,
+        )
+        self.qnet2 = GaussianQNetwork(
+            n_obs=n_obs,
+            n_act=n_act,
+            hidden_dim=hidden_dim,
+            v_min=v_min,
+            v_max=v_max,
+            device=device,
+        )
+        self.device = device
+
+    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        return (self.qnet1(obs, actions), self.qnet2(obs, actions))
+
+
+class Actor(nn.Module):
+
+    def __init__(
+        self,
+        n_obs: int,
+        n_act: int,
+        num_envs: int,
+        hidden_dim: int,
+        std_min: float = -5,
+        std_max: float = 0.5,
+        log_std_init: float = --3,
+        device: torch.device = None,
+    ):
+        super().__init__()
+        self.n_act = n_act
+        self.net = nn.Sequential(
+            nn.Linear(n_obs, hidden_dim, device=device),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim // 2, device=device),
+            nn.GELU(),
+        )
+        self.fc_mu = nn.Sequential(
+            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 4, n_act, device=device),
+        )
+        self.fc_log = nn.Sequential(
+            nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 4, n_act, device=device),
+        )
+        nn.init.uniform_(self.fc_mu[2].weight, -0.001, 0.001)
+        nn.init.zeros_(self.fc_mu[2].bias)
+        nn.init.uniform_(self.fc_log[2].weight, -0.001, 0.001)
+        nn.init.constant_(self.fc_log[2].bias, log_std_init)
+        self.register_buffer("std_min", torch.as_tensor(std_min, device=device))
+        self.register_buffer("std_max", torch.as_tensor(std_max, device=device))
+        self.register_buffer("mu_min", torch.as_tensor(-1, device=device))
+        self.register_buffer("mu_max", torch.as_tensor(1, device=device))
+        self.n_envs = num_envs
+        self.device = device
+
+    def distribution_parameters(self, obs):
+        x = self.net(obs)
+        mu = self.fc_mu(x)
+        mu = torch.clamp(mu, self.mu_min, self.mu_max)
+        log_std = self.fc_log(x)
+        std = torch.clamp(log_std, self.std_min, self.std_max).exp()
+        return mu, std
+
+    def forward(
+        self, obs: torch.Tensor, is_deterministic=False, clip=None
+    ) -> torch.Tensor:
+        mu, std = self.distribution_parameters(obs)
+        dist = GaussDistribution(mu, std, self.device)
+        if clip is not None:
+            if is_deterministic:
+                return mu, None
+            return dist.rsample_target(clip)
+        if is_deterministic:
+            actions = mu
+            return actions, dist.log_prob(actions)
+        return dist.rsample()
+
+    def get_actions(self, obs, is_deterministic=False):
+        mu, std = self.distribution_parameters(obs)
+        dist = GaussDistribution(mu, std, self.device)
+        if is_deterministic:
+            return mu, None
+        return dist.rsample()
+
+
+class FastDSACActor(Protocol):
+    def __call__(
+        self, observations: torch.Tensor, *, clip: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    def get_actions(
+        self, observations: torch.Tensor, is_deterministic: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]: ...
+
+    def parameters(self): ...
+
+
+class FastDSACCritic(Protocol):
+    def __call__(
+        self, observations: torch.Tensor, actions: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]: ...
+
+    def parameters(self): ...
+
+    def state_dict(self): ...
+
+    def load_state_dict(self, state_dict): ...
+
+
+@dataclass
+class BaseArgs:
+    # Experiment
+    env_name: str = "h1hand-stand-v0"
+    seed: int = 1
+    torch_deterministic: bool = True
+    cuda: bool = True
+    device_rank: int = 0
+    exp_name: str = "FastDSAC"
+    project: str = "FastDSAC"
+    use_wandb: bool = True
+    checkpoint_path: str | None = None
+
+    # Environment and training
+    num_envs: int = 128
+    num_eval_envs: int = 128
+    total_timesteps: int = 100000
+    learning_starts: int = 10
+    num_updates: int = 2
+    policy_frequency: int = 2
+    batch_size: int = 32768
+    buffer_size: int = 1024 * 50
+    num_steps: int = 1
+    gamma: float = 0.99
+    tau: float = 0.1
+
+    # Optimizer
+    critic_learning_rate: float = 3e-4
+    actor_learning_rate: float = 3e-4
+    critic_learning_rate_end: float = 3e-4
+    actor_learning_rate_end: float = 3e-4
+    weight_decay: float = 0.1
+
+    # Actor
+    std_min: float = 0.001
+    std_max: float = 0.4
+    log_std_init: float = 0.0
+
+    # Mean-centered truncation radius used by FastDSAC
+    policy_noise: float = 0.001
+
+    use_nact: bool = True
+    target_entropy: float = 0.0
+
+    # Critic
+    v_min: float = -250.0
+    v_max: float = 250.0
+    critic_hidden_dim: int = 1024
+    actor_hidden_dim: int = 512
+    use_cdq: bool = True
+    bias: float = 0.1
+
+    # Normalization and optimization options
+    obs_normalization: bool = True
+    reward_normalization: bool = False
+    use_grad_norm_clipping: bool = False
+    max_grad_norm: float = 0.0
+    disable_bootstrap: bool = False
+    amp: bool = True
+    amp_dtype: str = "bf16"
+    compile: bool = True
+    compile_mode: str = "reduce-overhead"
+
+    # MuJoCo Playground options
+    use_domain_randomization: bool = False
+    use_push_randomization: bool = False
+    use_tuned_reward: bool = False
+
+    # Evaluation and saving
+    measure_burnin: int = 3
+    eval_interval: int = 1000
+    render_interval: int = 5000
+    save_interval: int = 20000
+
+
+class SimpleReplayBuffer(nn.Module):
+    def __init__(
+        self,
+        n_env: int,
+        buffer_size: int,
+        n_obs: int,
+        n_act: int,
+        n_critic_obs: int,
+        asymmetric_obs: bool = False,
+        playground_mode: bool = False,
+        n_steps: int = 1,
+        gamma: float = 0.99,
+        device=None,
+    ):
+        """
+        A simple replay buffer that stores transitions in a circular buffer.
+        Supports n-step returns and asymmetric observations.
+
+        When playground_mode=True, critic_observations are treated as a concatenation of
+        regular observations and privileged observations, and only the privileged part is stored
+        to save memory.
+
+        TODO (Younggyo): Refactor to split this into SimpleReplayBuffer and NStepReplayBuffer
+        """
+        super().__init__()
+
+        self.n_env = n_env
+        self.buffer_size = buffer_size
+        self.n_obs = n_obs
+        self.n_act = n_act
+        self.n_critic_obs = n_critic_obs
+        self.asymmetric_obs = asymmetric_obs
+        self.playground_mode = playground_mode and asymmetric_obs
+        self.gamma = gamma
+        self.n_steps = n_steps
+        self.device = device
+
+        self.observations = torch.zeros(
+            (n_env, buffer_size, n_obs), device=device, dtype=torch.float
+        )
+        self.actions = torch.zeros(
+            (n_env, buffer_size, n_act), device=device, dtype=torch.float
+        )
+        self.rewards = torch.zeros(
+            (n_env, buffer_size), device=device, dtype=torch.float
+        )
+        self.dones = torch.zeros((n_env, buffer_size), device=device, dtype=torch.long)
+        self.truncations = torch.zeros(
+            (n_env, buffer_size), device=device, dtype=torch.long
+        )
+        self.next_observations = torch.zeros(
+            (n_env, buffer_size, n_obs), device=device, dtype=torch.float
+        )
+        if asymmetric_obs:
+            if self.playground_mode:
+                # Only store the privileged part of observations (n_critic_obs - n_obs)
+                self.privileged_obs_size = n_critic_obs - n_obs
+                self.privileged_observations = torch.zeros(
+                    (n_env, buffer_size, self.privileged_obs_size),
+                    device=device,
+                    dtype=torch.float,
+                )
+                self.next_privileged_observations = torch.zeros(
+                    (n_env, buffer_size, self.privileged_obs_size),
+                    device=device,
+                    dtype=torch.float,
+                )
+            else:
+                # Store full critic observations
+                self.critic_observations = torch.zeros(
+                    (n_env, buffer_size, n_critic_obs), device=device, dtype=torch.float
+                )
+                self.next_critic_observations = torch.zeros(
+                    (n_env, buffer_size, n_critic_obs), device=device, dtype=torch.float
+                )
+        self.ptr = 0
+
+    @torch.no_grad()
+    def extend(
+        self,
+        tensor_dict: TensorDict,
+    ):
+        observations = tensor_dict["observations"]
+        actions = tensor_dict["actions"]
+        rewards = tensor_dict["next"]["rewards"]
+        dones = tensor_dict["next"]["dones"]
+        truncations = tensor_dict["next"]["truncations"]
+        next_observations = tensor_dict["next"]["observations"]
+
+        ptr = self.ptr % self.buffer_size
+        self.observations[:, ptr] = observations
+        self.actions[:, ptr] = actions
+        self.rewards[:, ptr] = rewards
+        self.dones[:, ptr] = dones
+        self.truncations[:, ptr] = truncations
+        self.next_observations[:, ptr] = next_observations
+        if self.asymmetric_obs:
+            critic_observations = tensor_dict["critic_observations"]
+            next_critic_observations = tensor_dict["next"]["critic_observations"]
+
+            if self.playground_mode:
+                # Extract and store only the privileged part
+                privileged_observations = critic_observations[:, self.n_obs :]
+                next_privileged_observations = next_critic_observations[:, self.n_obs :]
+                self.privileged_observations[:, ptr] = privileged_observations
+                self.next_privileged_observations[:, ptr] = next_privileged_observations
+            else:
+                # Store full critic observations
+                self.critic_observations[:, ptr] = critic_observations
+                self.next_critic_observations[:, ptr] = next_critic_observations
+        self.ptr += 1
+
+    @torch.no_grad()
+    def sample(self, batch_size: int):
+        # we will sample n_env * batch_size transitions
+
+        if self.n_steps == 1:
+            indices = torch.randint(
+                0,
+                min(self.buffer_size, self.ptr),
+                (self.n_env, batch_size),
+                device=self.device,
+            )
+            obs_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_obs)
+            act_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_act)
+            observations = torch.gather(self.observations, 1, obs_indices).reshape(
+                self.n_env * batch_size, self.n_obs
+            )
+            next_observations = torch.gather(
+                self.next_observations, 1, obs_indices
+            ).reshape(self.n_env * batch_size, self.n_obs)
+            actions = torch.gather(self.actions, 1, act_indices).reshape(
+                self.n_env * batch_size, self.n_act
+            )
+
+            rewards = torch.gather(self.rewards, 1, indices).reshape(
+                self.n_env * batch_size
+            )
+            dones = torch.gather(self.dones, 1, indices).reshape(
+                self.n_env * batch_size
+            )
+            truncations = torch.gather(self.truncations, 1, indices).reshape(
+                self.n_env * batch_size
+            )
+            effective_n_steps = torch.ones_like(dones)
+            if self.asymmetric_obs:
+                if self.playground_mode:
+                    # Gather privileged observations
+                    priv_obs_indices = indices.unsqueeze(-1).expand(
+                        -1, -1, self.privileged_obs_size
+                    )
+                    privileged_observations = torch.gather(
+                        self.privileged_observations, 1, priv_obs_indices
+                    ).reshape(self.n_env * batch_size, self.privileged_obs_size)
+                    next_privileged_observations = torch.gather(
+                        self.next_privileged_observations, 1, priv_obs_indices
+                    ).reshape(self.n_env * batch_size, self.privileged_obs_size)
+
+                    # Concatenate with regular observations to form full critic observations
+                    critic_observations = torch.cat(
+                        [observations, privileged_observations], dim=1
+                    )
+                    next_critic_observations = torch.cat(
+                        [next_observations, next_privileged_observations], dim=1
+                    )
+                else:
+                    # Gather full critic observations
+                    critic_obs_indices = indices.unsqueeze(-1).expand(
+                        -1, -1, self.n_critic_obs
+                    )
+                    critic_observations = torch.gather(
+                        self.critic_observations, 1, critic_obs_indices
+                    ).reshape(self.n_env * batch_size, self.n_critic_obs)
+                    next_critic_observations = torch.gather(
+                        self.next_critic_observations, 1, critic_obs_indices
+                    ).reshape(self.n_env * batch_size, self.n_critic_obs)
+        else:
+            # Sample base indices
+            if self.ptr >= self.buffer_size:
+                # When the buffer is full, there is no protection against sampling across different episodes
+                # We avoid this by temporarily setting self.pos - 1 to truncated = True if not done
+                # https://github.com/DLR-RM/stable-baselines3/blob/b91050ca94f8bce7a0285c91f85da518d5a26223/stable_baselines3/common/buffers.py#L857-L860
+                # TODO (Younggyo): Change the reference when this SB3 branch is merged
+                current_pos = self.ptr % self.buffer_size
+                curr_truncations = self.truncations[:, current_pos - 1].clone()
+                self.truncations[:, current_pos - 1] = torch.logical_not(
+                    self.dones[:, current_pos - 1]
+                )
+                indices = torch.randint(
+                    0,
+                    self.buffer_size,
+                    (self.n_env, batch_size),
+                    device=self.device,
+                )
+            else:
+                # Buffer not full - ensure n-step sequence doesn't exceed valid data
+                max_start_idx = max(1, self.ptr - self.n_steps + 1)
+                indices = torch.randint(
+                    0,
+                    max_start_idx,
+                    (self.n_env, batch_size),
+                    device=self.device,
+                )
+            obs_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_obs)
+            act_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_act)
+
+            # Get base transitions
+            observations = torch.gather(self.observations, 1, obs_indices).reshape(
+                self.n_env * batch_size, self.n_obs
+            )
+            actions = torch.gather(self.actions, 1, act_indices).reshape(
+                self.n_env * batch_size, self.n_act
+            )
+            if self.asymmetric_obs:
+                if self.playground_mode:
+                    # Gather privileged observations
+                    priv_obs_indices = indices.unsqueeze(-1).expand(
+                        -1, -1, self.privileged_obs_size
+                    )
+                    privileged_observations = torch.gather(
+                        self.privileged_observations, 1, priv_obs_indices
+                    ).reshape(self.n_env * batch_size, self.privileged_obs_size)
+
+                    # Concatenate with regular observations to form full critic observations
+                    critic_observations = torch.cat(
+                        [observations, privileged_observations], dim=1
+                    )
+                else:
+                    # Gather full critic observations
+                    critic_obs_indices = indices.unsqueeze(-1).expand(
+                        -1, -1, self.n_critic_obs
+                    )
+                    critic_observations = torch.gather(
+                        self.critic_observations, 1, critic_obs_indices
+                    ).reshape(self.n_env * batch_size, self.n_critic_obs)
+
+            # Create sequential indices for each sample
+            # This creates a [n_env, batch_size, n_step] tensor of indices
+            seq_offsets = torch.arange(self.n_steps, device=self.device).view(1, 1, -1)
+            all_indices = (
+                indices.unsqueeze(-1) + seq_offsets
+            ) % self.buffer_size  # [n_env, batch_size, n_step]
+
+            # Gather all rewards and terminal flags
+            # Using advanced indexing - result shapes: [n_env, batch_size, n_step]
+            all_rewards = torch.gather(
+                self.rewards.unsqueeze(-1).expand(-1, -1, self.n_steps), 1, all_indices
+            )
+            all_dones = torch.gather(
+                self.dones.unsqueeze(-1).expand(-1, -1, self.n_steps), 1, all_indices
+            )
+            all_truncations = torch.gather(
+                self.truncations.unsqueeze(-1).expand(-1, -1, self.n_steps),
+                1,
+                all_indices,
+            )
+
+            # Create masks for rewards *after* first done
+            # This creates a cumulative product that zeroes out rewards after the first done
+            all_dones_shifted = torch.cat(
+                [torch.zeros_like(all_dones[:, :, :1]), all_dones[:, :, :-1]], dim=2
+            )  # First reward should not be masked
+            done_masks = torch.cumprod(
+                1.0 - all_dones_shifted, dim=2
+            )  # [n_env, batch_size, n_step]
+            effective_n_steps = done_masks.sum(2)
+
+            # Create discount factors
+            discounts = torch.pow(
+                self.gamma, torch.arange(self.n_steps, device=self.device)
+            )  # [n_steps]
+
+            # Apply masks and discounts to rewards
+            masked_rewards = all_rewards * done_masks  # [n_env, batch_size, n_step]
+            discounted_rewards = masked_rewards * discounts.view(
+                1, 1, -1
+            )  # [n_env, batch_size, n_step]
+
+            # Sum rewards along the n_step dimension
+            n_step_rewards = discounted_rewards.sum(dim=2)  # [n_env, batch_size]
+
+            # Find index of first done or truncation or last step for each sequence
+            first_done = torch.argmax(
+                (all_dones > 0).float(), dim=2
+            )  # [n_env, batch_size]
+            first_trunc = torch.argmax(
+                (all_truncations > 0).float(), dim=2
+            )  # [n_env, batch_size]
+
+            # Handle case where there are no dones or truncations
+            no_dones = all_dones.sum(dim=2) == 0
+            no_truncs = all_truncations.sum(dim=2) == 0
+
+            # When no dones or truncs, use the last index
+            first_done = torch.where(no_dones, self.n_steps - 1, first_done)
+            first_trunc = torch.where(no_truncs, self.n_steps - 1, first_trunc)
+
+            # Take the minimum (first) of done or truncation
+            final_indices = torch.minimum(
+                first_done, first_trunc
+            )  # [n_env, batch_size]
+
+            # Create indices to gather the final next observations
+            final_next_obs_indices = torch.gather(
+                all_indices, 2, final_indices.unsqueeze(-1)
+            ).squeeze(
+                -1
+            )  # [n_env, batch_size]
+
+            # Gather final values
+            final_next_observations = self.next_observations.gather(
+                1, final_next_obs_indices.unsqueeze(-1).expand(-1, -1, self.n_obs)
+            )
+            final_dones = self.dones.gather(1, final_next_obs_indices)
+            final_truncations = self.truncations.gather(1, final_next_obs_indices)
+
+            if self.asymmetric_obs:
+                if self.playground_mode:
+                    # Gather final privileged observations
+                    final_next_privileged_observations = (
+                        self.next_privileged_observations.gather(
+                            1,
+                            final_next_obs_indices.unsqueeze(-1).expand(
+                                -1, -1, self.privileged_obs_size
+                            ),
+                        )
+                    )
+
+                    # Reshape for output
+                    next_privileged_observations = (
+                        final_next_privileged_observations.reshape(
+                            self.n_env * batch_size, self.privileged_obs_size
+                        )
+                    )
+
+                    # Concatenate with next observations to form full next critic observations
+                    next_observations_reshaped = final_next_observations.reshape(
+                        self.n_env * batch_size, self.n_obs
+                    )
+                    next_critic_observations = torch.cat(
+                        [next_observations_reshaped, next_privileged_observations],
+                        dim=1,
+                    )
+                else:
+                    # Gather final next critic observations directly
+                    final_next_critic_observations = (
+                        self.next_critic_observations.gather(
+                            1,
+                            final_next_obs_indices.unsqueeze(-1).expand(
+                                -1, -1, self.n_critic_obs
+                            ),
+                        )
+                    )
+                    next_critic_observations = final_next_critic_observations.reshape(
+                        self.n_env * batch_size, self.n_critic_obs
+                    )
+
+            # Reshape everything to batch dimension
+            rewards = n_step_rewards.reshape(self.n_env * batch_size)
+            dones = final_dones.reshape(self.n_env * batch_size)
+            truncations = final_truncations.reshape(self.n_env * batch_size)
+            effective_n_steps = effective_n_steps.reshape(self.n_env * batch_size)
+            next_observations = final_next_observations.reshape(
+                self.n_env * batch_size, self.n_obs
+            )
+
+        out = TensorDict(
+            {
+                "observations": observations,
+                "actions": actions,
+                "next": {
+                    "rewards": rewards,
+                    "dones": dones,
+                    "truncations": truncations,
+                    "observations": next_observations,
+                    "effective_n_steps": effective_n_steps,
+                },
+            },
+            batch_size=self.n_env * batch_size,
+        )
+        if self.asymmetric_obs:
+            out["critic_observations"] = critic_observations
+            out["next"]["critic_observations"] = next_critic_observations
+
+        if self.n_steps > 1 and self.ptr >= self.buffer_size:
+            # Roll back the truncation flags introduced for safe sampling
+            self.truncations[:, current_pos - 1] = curr_truncations
+        return out
+
+
+class FastDSACReplay(SimpleReplayBuffer):
+    _checkpoint_fields = (
+        "observations", "actions", "rewards", "dones", "truncations",
+        "next_observations", "write_positions", "valid_counts",
+    )
+
+    def __init__(self, n_env, buffer_size, n_obs, n_act, device):
+        super().__init__(n_env, buffer_size, n_obs, n_act, n_obs, device=device)
+        self.write_positions = torch.zeros(n_env, dtype=torch.long, device=device)
+        self.valid_counts = torch.zeros(n_env, dtype=torch.long, device=device)
+
+    def checkpoint_state(self):
+        return {field: getattr(self, field) for field in self._checkpoint_fields}
+
+    def restore_checkpoint_state(self, state):
+        for field in self._checkpoint_fields:
+            getattr(self, field).copy_(state[field])
+
+    @torch.no_grad()
+    def extend(self, agent_ids, transitions):
+        ids = torch.as_tensor(agent_ids, device=self.device)
+        positions = self.write_positions[ids]
+        successor = transitions["next"]
+        self.observations[ids, positions] = transitions["observations"]
+        self.actions[ids, positions] = transitions["actions"]
+        self.next_observations[ids, positions] = successor["observations"]
+        self.rewards[ids, positions] = successor["rewards"]
+        self.dones[ids, positions] = successor["dones"]
+        self.truncations[ids, positions] = successor["truncations"]
+        self.write_positions[ids] = (positions + 1) % self.buffer_size
+        self.valid_counts[ids] = (self.valid_counts[ids] + 1).clamp_max(self.buffer_size)
+        return ids, positions
+
+    @torch.no_grad()
+    def sample(self, batch_size):
+        ids = self.valid_counts.nonzero().flatten()
+        counts = self.valid_counts[ids, None]
+        positions = (torch.rand((ids.numel(), batch_size), dtype=torch.float64, device=self.device) * counts).long()
+        return self._gather(ids, positions)
+
+    def _gather(self, ids, positions):
+        ids = ids[:, None]
+        dones = self.dones[ids, positions].flatten()
+        return TensorDict(
+            {
+                "observations": self.observations[ids, positions].flatten(0, 1),
+                "actions": self.actions[ids, positions].flatten(0, 1),
+                "next": {
+                    "observations": self.next_observations[ids, positions].flatten(0, 1),
+                    "rewards": self.rewards[ids, positions].flatten(),
+                    "dones": dones,
+                    "truncations": self.truncations[ids, positions].flatten(),
+                    "effective_n_steps": torch.ones_like(dones),
+                },
+            },
+            batch_size=[dones.numel()],
+        )
+
+
+class PrioritizedFastDSACReplay(FastDSACReplay):
+    _checkpoint_fields = (*FastDSACReplay._checkpoint_fields, "priority_mass", "max_priority_mass")
+
+    def __init__(self, n_env, buffer_size, n_obs, n_act, device, per):
+        super().__init__(n_env, buffer_size, n_obs, n_act, device)
+        self.alpha = per["alpha"]
+        self.epsilon = per["epsilon"]
+        self.priority_mass = torch.zeros(n_env, buffer_size, device=device, dtype=torch.float32)
+        self.max_priority_mass = self.priority_mass.new_ones(())
+
+    @torch.no_grad()
+    def extend(self, agent_ids, transitions):
+        ids, positions = super().extend(agent_ids, transitions)
+        self.priority_mass[ids, positions] = self.max_priority_mass
+
+    @torch.no_grad()
+    def sample(self, batch_size, beta):
+        ids = self.valid_counts.nonzero().flatten()
+        mass = self.priority_mass if ids.numel() == self.n_env else self.priority_mass[ids]
+        cumulative = mass.cumsum(dim=1, dtype=torch.float64)
+        total = cumulative[:, -1:]
+        draws = torch.rand((ids.numel(), batch_size), device=self.device, dtype=cumulative.dtype) * total
+        positions = torch.searchsorted(cumulative, draws, right=True)
+        probabilities = self.priority_mass[ids[:, None], positions] / total
+        weights = (self.valid_counts[ids, None] * probabilities).pow(-beta).float()
+        batch = self._gather(ids, positions)
+        batch["per_weights"] = weights.flatten()
+        batch["per_indices"] = (ids[:, None] * self.buffer_size + positions).flatten()
+        return batch
+
+    @torch.no_grad()
+    def update_priorities(self, batch, td_errors):
+        mass = (td_errors.float() + self.epsilon).pow(self.alpha)
+        mass = torch.where(torch.isfinite(mass), mass.clamp_min(torch.finfo(mass.dtype).tiny), self.max_priority_mass)
+        self.priority_mass.flatten().scatter_reduce_(
+            0, batch["per_indices"], mass, reduce="amax", include_self=False
+        )
+        self.max_priority_mass.copy_(torch.maximum(self.max_priority_mass, mass.max()))
+
+
+class EmpiricalNormalization(nn.Module):
+    """Normalize mean and variance of values based on empirical values."""
+
+    def __init__(self, shape, device, eps=1e-2, until=None):
+        """Initialize EmpiricalNormalization module.
+
+        Args:
+            shape (int or tuple of int): Shape of input values except batch axis.
+            eps (float): Small value for stability.
+            until (int or None): If this arg is specified, the link learns input values until the sum of batch sizes
+            exceeds it.
+        """
+        super().__init__()
+        self.eps = eps
+        self.until = until
+        self.device = device
+        self.register_buffer("_mean", torch.zeros(shape).unsqueeze(0).to(device))
+        self.register_buffer("_var", torch.ones(shape).unsqueeze(0).to(device))
+        self.register_buffer("_std", torch.ones(shape).unsqueeze(0).to(device))
+        self.register_buffer("count", torch.tensor(0, dtype=torch.long).to(device))
+
+    @property
+    def mean(self):
+        return self._mean.squeeze(0).clone()
+
+    @property
+    def std(self):
+        return self._std.squeeze(0).clone()
+
+    @torch.no_grad()
+    def forward(
+        self, x: torch.Tensor, center: bool = True, update: bool = True
+    ) -> torch.Tensor:
+        if x.shape[1:] != self._mean.shape[1:]:
+            raise ValueError(
+                f"Expected input of shape (*,{self._mean.shape[1:]}), got {x.shape}"
+            )
+
+        if self.training and update:
+            self.update(x)
+        if center:
+            return (x - self._mean) / (self._std + self.eps)
+        else:
+            return x / (self._std + self.eps)
+
+    @torch.jit.unused
+    def update(self, x):
+        if self.until is not None and self.count >= self.until:
+            return
+
+        if dist.is_available() and dist.is_initialized():
+            # Calculate global batch size arithmetically
+            local_batch_size = x.shape[0]
+            world_size = dist.get_world_size()
+            global_batch_size = world_size * local_batch_size
+
+            # Calculate the stats
+            x_shifted = x - self._mean
+            local_sum_shifted = torch.sum(x_shifted, dim=0, keepdim=True)
+            local_sum_sq_shifted = torch.sum(x_shifted.pow(2), dim=0, keepdim=True)
+
+            # Sync the stats across all processes
+            stats_to_sync = torch.cat([local_sum_shifted, local_sum_sq_shifted], dim=0)
+            dist.all_reduce(stats_to_sync, op=dist.ReduceOp.SUM)
+            global_sum_shifted, global_sum_sq_shifted = stats_to_sync
+
+            # Calculate the mean and variance of the global batch
+            batch_mean_shifted = global_sum_shifted / global_batch_size
+            batch_var = (
+                global_sum_sq_shifted / global_batch_size - batch_mean_shifted.pow(2)
+            )
+            batch_mean = batch_mean_shifted + self._mean
+
+        else:
+            global_batch_size = x.shape[0]
+            batch_mean = torch.mean(x, dim=0, keepdim=True)
+            batch_var = torch.var(x, dim=0, keepdim=True, unbiased=False)
+
+        new_count = self.count + global_batch_size
+
+        # Update mean
+        delta = batch_mean - self._mean
+        self._mean.copy_(self._mean + delta * (global_batch_size / new_count))
+
+        # Update variance
+        delta2 = batch_mean - self._mean
+        m_a = self._var * self.count
+        m_b = batch_var * global_batch_size
+        M2 = m_a + m_b + delta2.pow(2) * (self.count * global_batch_size / new_count)
+        self._var.copy_(M2 / new_count)
+        self._std.copy_(self._var.sqrt())
+        self.count.copy_(new_count)
+
+    @torch.jit.unused
+    def inverse(self, y):
+        return y * (self._std + self.eps) + self._mean
+
+
+class RewardNormalizer(nn.Module):
+    def __init__(
+        self,
+        gamma: float,
+        device: torch.device,
+        g_max: float = 10.0,
+        epsilon: float = 1e-8,
+    ):
+        super().__init__()
+        self.register_buffer(
+            "G", torch.zeros(1, device=device)
+        )  # running estimate of the discounted return
+        self.register_buffer("G_r_max", torch.zeros(1, device=device))  # running-max
+        self.G_rms = EmpiricalNormalization(shape=1, device=device)
+        self.gamma = gamma
+        self.g_max = g_max
+        self.epsilon = epsilon
+
+    def _scale_reward(self, rewards: torch.Tensor) -> torch.Tensor:
+        var_denominator = self.G_rms.std[0] + self.epsilon
+        min_required_denominator = self.G_r_max / self.g_max
+        denominator = torch.maximum(var_denominator, min_required_denominator)
+
+        return rewards / denominator
+
+    def update_stats(
+        self,
+        rewards: torch.Tensor,
+        dones: torch.Tensor,
+    ):
+        self.G = self.gamma * (1 - dones) * self.G + rewards
+        self.G_rms.update(self.G.view(-1, 1))
+
+        local_max = torch.max(torch.abs(self.G))
+
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(local_max, op=dist.ReduceOp.MAX)
+
+        self.G_r_max = max(self.G_r_max, local_max)
+
+    def forward(self, rewards: torch.Tensor) -> torch.Tensor:
+        return self._scale_reward(rewards)
+
+
+
+class IdentityWithUpdate(nn.Identity):
+
+    def forward(self, x, update: bool = False):
+        return x
+
+
+def build_fastdsac(
+    args: BaseArgs,
+    n_obs: int,
+    n_act: int,
+    device,
+    *,
+    actor_factory: Callable[[], FastDSACActor],
+    critic_factory: Callable[[], FastDSACCritic],
+    n_critic_obs=None,
+):
+    device = torch.device(device)
+    torch.set_float32_matmul_precision("high")
+    envs = SimpleNamespace(asymmetric_obs=n_critic_obs is not None)
+    if n_critic_obs is None:
+        n_critic_obs = n_obs
+    amp_enabled = args.amp and args.cuda and torch.cuda.is_available()
+    amp_device_type = (
+        "cuda"
+        if args.cuda and torch.cuda.is_available()
+        else "mps" if args.cuda and torch.backends.mps.is_available() else "cpu"
+    )
+    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    scaler = GradScaler(enabled=amp_enabled and amp_dtype == torch.float16)
+    if args.obs_normalization:
+        obs_normalizer = EmpiricalNormalization(shape=n_obs, device=device)
+        critic_obs_normalizer = EmpiricalNormalization(
+            shape=n_critic_obs, device=device
+        )
+    else:
+        obs_normalizer = IdentityWithUpdate()
+        critic_obs_normalizer = IdentityWithUpdate()
+    if args.reward_normalization:
+        reward_normalizer = RewardNormalizer(
+            gamma=args.gamma, device=device, g_max=min(abs(args.v_min), abs(args.v_max))
+        )
+    else:
+        reward_normalizer = nn.Identity()
+    actor = actor_factory()
+    actor_detach = actor_factory()
+    from_module(actor).data.to_module(actor_detach)
+    policy = actor_detach.get_actions
+    qnet = critic_factory()
+    qnet_target = critic_factory()
+    qnet_target.load_state_dict(qnet.state_dict())
+    policy_q = getattr(qnet, "policy_values", qnet)
+    log_alpha = nn.Parameter(
+        torch.log(torch.tensor(0.0001, dtype=torch.float32, device=device))
+    )
+
+    target_entropy = -n_act
+
+    q_optimizer = optim.AdamW(
+        list(qnet.parameters()),
+        lr=torch.tensor(args.critic_learning_rate, device=device),
+        weight_decay=args.weight_decay,
+    )
+    actor_optimizer = optim.AdamW(
+        actor.parameters(),
+        lr=torch.tensor(args.actor_learning_rate, device=device),
+        weight_decay=args.weight_decay,
+    )
+    alpha_optimizer = optim.AdamW(
+        [log_alpha],
+        lr=torch.tensor(args.critic_learning_rate, device=device),
+        weight_decay=args.weight_decay,
+    )
+    q_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+        q_optimizer,
+        T_max=args.total_timesteps,
+        eta_min=torch.tensor(args.critic_learning_rate_end, device=device),
+    )
+    actor_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+        actor_optimizer,
+        T_max=args.total_timesteps,
+        eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
+    )
+    alpha_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+        alpha_optimizer,
+        T_max=args.total_timesteps,
+        eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
+    )
+    policy_noise = args.policy_noise
+
+    def q_evaluate(mean, std):
+        normal = Normal(torch.zeros_like(mean), torch.ones_like(std))
+        z = normal.sample()
+        z = torch.clamp(z, -3, 3)
+        q_value = mean + torch.mul(z, std)
+        return (mean, std, q_value)
+
+
+    def compute_target_q(
+        r, done, bootstrap, discount, q, q_std, q_next, q_next_sample, next_log_prob
+    ):
+        done = done.float()
+        alpha = log_alpha.exp().detach()
+        target_q = r + bootstrap * discount * (q_next - alpha * next_log_prob)
+        target_q_sample = r + bootstrap * discount * (
+            q_next_sample - alpha * next_log_prob
+        )
+        td_bound = 3 * q_std
+        difference = torch.clamp(target_q_sample - q, -td_bound, td_bound)
+        target_q_bound = q + difference
+        return (target_q.detach(), target_q_bound.detach())
+
+
+    @torch.no_grad()
+    @torch._dynamo.disable
+    def ema_update_tensor(
+        prev: torch.Tensor | None,
+        x: torch.Tensor,
+        tau: float,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        cur = x.detach().mean().clone().to(device=device, dtype=dtype)
+        if prev is None:
+            return cur
+        return prev.mul_(1 - tau).add_(tau * cur)
+
+
+    def update_main(data, meanstd, logs_dict):
+        with autocast(
+            device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
+        ):
+            observations = data["observations"]
+            next_observations = data["next"]["observations"]
+            if envs.asymmetric_obs:
+                critic_observations = data["critic_observations"]
+                next_critic_observations = data["next"]["critic_observations"]
+            else:
+                critic_observations = observations
+                next_critic_observations = next_observations
+            actions = data["actions"]
+            rewards = data["next"]["rewards"]
+            dones = data["next"]["dones"].bool()
+            truncations = data["next"]["truncations"].bool()
+            if args.disable_bootstrap:
+                bootstrap = (~dones).float()
+            else:
+                bootstrap = (truncations | ~dones).float()
+            discount = args.gamma ** data["next"]["effective_n_steps"]
+            with torch.no_grad():
+                next_state_actions, next_log_prob = actor(
+                    next_observations, clip=policy_noise
+                )
+            with torch.no_grad():
+                (qf1_target_next_value, qf1_target_next_std), (
+                    qf2_target_next_value,
+                    qf2_target_next_std,
+                ) = qnet_target(next_critic_observations, next_state_actions)
+                (
+                    qf1_target_next_value,
+                    qf1_target_next_std,
+                    qf1_target_next_value_sample,
+                ) = q_evaluate(qf1_target_next_value, qf1_target_next_std)
+                (
+                    qf2_target_next_value,
+                    qf2_target_next_std,
+                    qf2_target_next_value_sample,
+                ) = q_evaluate(qf2_target_next_value, qf2_target_next_std)
+                if args.use_cdq:
+                    qf_target_next_value_sample = torch.where(
+                        qf1_target_next_value < qf2_target_next_value,
+                        qf1_target_next_value_sample,
+                        qf2_target_next_value_sample,
+                    )
+                    qf_target_next_value = torch.min(
+                        qf1_target_next_value, qf2_target_next_value
+                    )
+                else:
+                    qf_target_next_value = 0.5 * (
+                        qf1_target_next_value + qf2_target_next_value
+                    )
+                    qf_target_next_value_sample = 0.5 * (
+                        qf1_target_next_value_sample + qf2_target_next_value_sample
+                    )
+            (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, actions)
+            with torch.no_grad():
+                tau_b = 0.005
+                oldmean_std1 = meanstd["mean_std1"]
+                oldmean_std2 = meanstd["mean_std2"]
+                mean_std1 = ema_update_tensor(
+                    oldmean_std1, qf1_std, tau_b, qf1_std.device, qf1_std.dtype
+                )
+                mean_std2 = ema_update_tensor(
+                    oldmean_std2, qf2_std, tau_b, qf2_std.device, qf2_std.dtype
+                )
+                meanstd["mean_std1"] = mean_std1.detach()
+                meanstd["mean_std2"] = mean_std2.detach()
+                if args.use_cdq:
+                    target_q1, target_q1_bound = compute_target_q(
+                        rewards,
+                        dones,
+                        bootstrap,
+                        discount,
+                        qf1.detach(),
+                        mean_std1.detach(),
+                        qf_target_next_value.detach(),
+                        qf_target_next_value_sample.detach(),
+                        next_log_prob.detach(),
+                    )
+                    target_q2, target_q2_bound = compute_target_q(
+                        rewards,
+                        dones,
+                        bootstrap,
+                        discount,
+                        qf2.detach(),
+                        mean_std2.detach(),
+                        qf_target_next_value.detach(),
+                        qf_target_next_value_sample.detach(),
+                        next_log_prob.detach(),
+                    )
+                else:
+                    target_q1, target_q1_bound = compute_target_q(
+                        rewards,
+                        dones,
+                        bootstrap,
+                        discount,
+                        qf1.detach(),
+                        mean_std1.detach(),
+                        qf_target_next_value.detach(),
+                        qf_target_next_value_sample.detach(),
+                        next_log_prob.detach(),
+                    )
+                    target_q2, target_q2_bound = compute_target_q(
+                        rewards,
+                        dones,
+                        bootstrap,
+                        discount,
+                        qf2.detach(),
+                        mean_std2.detach(),
+                        qf_target_next_value.detach(),
+                        qf_target_next_value_sample.detach(),
+                        next_log_prob.detach(),
+                    )
+                qf1_std_detach = torch.clamp(qf1_std, min=0.0).detach()
+                qf2_std_detach = torch.clamp(qf2_std, min=0.0).detach()
+                bias = args.bias
+            td1 = (target_q1 - qf1).detach()
+            td2 = (target_q2 - qf2).detach()
+            qf1_terms = (
+                -td1
+                / (torch.pow(qf1_std_detach, 2) + bias)
+                * qf1
+                - (torch.pow(qf1.detach() - target_q1_bound, 2) - qf1_std_detach.pow(2))
+                / (torch.pow(qf1_std_detach, 3) + bias)
+                * qf1_std
+            )
+            qf2_terms = (
+                -td2
+                / (torch.pow(qf2_std_detach, 2) + bias)
+                * qf2
+                - (torch.pow(qf2.detach() - target_q2_bound, 2) - qf2_std_detach.pow(2))
+                / (torch.pow(qf2_std_detach, 3) + bias)
+                * qf2_std
+            )
+            per_weights = data.get("per_weights", None)
+            if per_weights is not None:
+                qf1_terms = qf1_terms * per_weights
+                qf2_terms = qf2_terms * per_weights
+                logs_dict["_per_td_errors"] = (td1.float().abs() + td2.float().abs()) * 0.5
+            qf1_loss = (torch.pow(mean_std1, 2) + bias) * qf1_terms.mean()
+            qf2_loss = (torch.pow(mean_std2, 2) + bias) * qf2_terms.mean()
+            qf_loss = qf1_loss + qf2_loss
+        q_optimizer.zero_grad(set_to_none=True)
+        scaler.scale(qf_loss).backward()
+        scaler.unscale_(q_optimizer)
+        if args.use_grad_norm_clipping:
+            critic_grad_norm = torch.nn.utils.clip_grad_norm_(
+                qnet.parameters(),
+                max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
+            )
+        else:
+            critic_grad_norm = torch.tensor(0.0, device=device)
+        scaler.step(q_optimizer)
+        scaler.update()
+        logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
+        logs_dict["qf_loss"] = qf_loss.detach()
+        logs_dict["qf_max"] = qf1_target_next_value.max().detach()
+        logs_dict["qf_min"] = qf1_target_next_value.min().detach()
+        logs_dict["qf"] = qf1_target_next_value.mean().detach()
+        logs_dict["mean_std1"] = mean_std1.detach()
+        logs_dict["mean_std2"] = mean_std2.detach()
+        return logs_dict
+
+
+    def update_pol(data, logs_dict):
+        with autocast(
+            device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
+        ):
+            critic_observations = (
+                data["critic_observations"]
+                if envs.asymmetric_obs
+                else data["observations"]
+            )
+            new_actions, new_log_prob = actor(data["observations"])
+            (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, new_actions)
+            if args.use_cdq:
+                qf_value = torch.minimum(qf1_value, qf2_value)
+            else:
+                qf_value = (qf1_value + qf2_value) / 2.0
+            actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
+            alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy).mean()
+            total_loss = actor_loss + alpha_loss
+            entropy = -new_log_prob.mean()
+        actor_optimizer.zero_grad(set_to_none=True)
+        alpha_optimizer.zero_grad(set_to_none=True)
+        scaler.scale(total_loss).backward()
+        scaler.unscale_(actor_optimizer)
+        if args.use_grad_norm_clipping:
+            actor_grad_norm = torch.nn.utils.clip_grad_norm_(
+                actor.parameters(),
+                max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
+            )
+        else:
+            actor_grad_norm = torch.tensor(0.0, device=device)
+        scaler.unscale_(alpha_optimizer)
+        if args.use_grad_norm_clipping:
+            alpha_grad_norm = torch.nn.utils.clip_grad_norm_(
+                [log_alpha],
+                max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
+            )
+        else:
+            alpha_grad_norm = torch.tensor(0.0, device=device)
+        scaler.step(actor_optimizer)
+        scaler.step(alpha_optimizer)
+        scaler.update()
+        logs_dict["actor_grad_norm"] = actor_grad_norm.detach()
+        logs_dict["actor_loss"] = actor_loss.detach()
+        logs_dict["entropy"] = entropy.detach()
+        logs_dict["alpha_grad_norm"] = alpha_grad_norm.detach()
+        logs_dict["alpha_loss"] = alpha_loss.detach()
+        return logs_dict
+
+
+    @torch.no_grad()
+    def soft_update(src, tgt, tau: float):
+        src_ps = [p.data for p in src.parameters()]
+        tgt_ps = [p.data for p in tgt.parameters()]
+        torch._foreach_mul_(tgt_ps, 1.0 - tau)
+        torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
+
+    if args.compile:
+        compile_mode = args.compile_mode
+        update_main = torch.compile(update_main, mode=compile_mode)
+        update_pol = torch.compile(update_pol, mode=compile_mode)
+        policy = torch.compile(policy, mode=None)
+        normalize_obs = torch.compile(obs_normalizer.forward, mode=None)
+        normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None)
+        if args.reward_normalization:
+            update_stats = torch.compile(reward_normalizer.update_stats, mode=None)
+        normalize_reward = torch.compile(reward_normalizer.forward, mode=None)
+    else:
+        normalize_obs = obs_normalizer.forward
+        normalize_critic_obs = critic_obs_normalizer.forward
+        if args.reward_normalization:
+            update_stats = reward_normalizer.update_stats
+        normalize_reward = reward_normalizer.forward
+
+    meanstd = TensorDict({"mean_std1": None, "mean_std2": None})
+
+    def update(data, global_step, update_index, logs_dict=None, *, priority_feedback=None):
+        # update_index is zero-based within the current num_updates block.
+        if logs_dict is None:
+            logs_dict = TensorDict()
+        data["observations"] = normalize_obs(data["observations"])
+        data["next"]["observations"] = normalize_obs(
+            data["next"]["observations"]
+        )
+        if envs.asymmetric_obs:
+            data["critic_observations"] = normalize_critic_obs(
+                data["critic_observations"]
+            )
+            data["next"]["critic_observations"] = normalize_critic_obs(
+                data["next"]["critic_observations"]
+            )
+        raw_rewards = data["next"]["rewards"]
+        data["next"]["rewards"] = normalize_reward(raw_rewards)
+        logs_dict = update_main(data, meanstd, logs_dict)
+        if priority_feedback is not None:
+            priority_feedback(data, logs_dict.pop("_per_td_errors"))
+        if args.num_updates > 1:
+            if update_index % args.policy_frequency == 1:
+                logs_dict = update_pol(data, logs_dict)
+        elif global_step % args.policy_frequency == 0:
+            logs_dict = update_pol(data, logs_dict)
+        soft_update(qnet, qnet_target, args.tau)
+        return logs_dict
+
+    def step_schedulers():
+        actor_scheduler.step()
+        q_scheduler.step()
+        alpha_scheduler.step()
+
+    return SimpleNamespace(
+        args=args,
+        device=device,
+        asymmetric_obs=envs.asymmetric_obs,
+        actor=actor,
+        actor_detach=actor_detach,
+        qnet=qnet,
+        qnet_target=qnet_target,
+        log_alpha=log_alpha,
+        target_entropy=target_entropy,
+        obs_normalizer=obs_normalizer,
+        critic_obs_normalizer=critic_obs_normalizer,
+        reward_normalizer=reward_normalizer,
+        q_optimizer=q_optimizer,
+        actor_optimizer=actor_optimizer,
+        alpha_optimizer=alpha_optimizer,
+        q_scheduler=q_scheduler,
+        actor_scheduler=actor_scheduler,
+        alpha_scheduler=alpha_scheduler,
+        scaler=scaler,
+        amp_enabled=amp_enabled,
+        amp_device_type=amp_device_type,
+        amp_dtype=amp_dtype,
+        meanstd=meanstd,
+        policy=policy,
+        normalize_obs=normalize_obs,
+        normalize_critic_obs=normalize_critic_obs,
+        normalize_reward=normalize_reward,
+        update_stats=update_stats if args.reward_normalization else None,
+        update=update,
+        step_schedulers=step_schedulers,
+    )

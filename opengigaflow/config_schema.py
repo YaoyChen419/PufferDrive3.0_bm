@@ -413,6 +413,23 @@ class EvaluationConfig:
 
 
 @dataclass
+class FastDSACPERConfig:
+    enabled: bool = False
+    alpha: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.4)
+    beta0: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.4)
+    epsilon: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1e-6)
+
+
+@dataclass
+class FastDSACConfig:
+    enabled: bool = False
+    total_timesteps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    batch_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    buffer_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    per: FastDSACPERConfig = field(default_factory=FastDSACPERConfig)
+
+
+@dataclass
 class OpenGigaFlowConfig:
     load_model_path: str | None = MISSING
     num_scenarios: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
@@ -428,6 +445,12 @@ class OpenGigaFlowConfig:
     policy: DrivePolicyConfig = MISSING
     train: TrainingConfig = MISSING
     eval: EvaluationConfig | None = None
+
+    swanlab: bool = False
+    swanlab_project: str = _constrained_field(NONEMPTY_STRING_CONSTRAINT, default="opengigaflow")
+    swanlab_group: str = _constrained_field(NONEMPTY_STRING_CONSTRAINT, default="debug")
+
+    fastdsac: FastDSACConfig = field(default_factory=FastDSACConfig)
 
     # Absent from the YAML; normalization materializes these defaults.
     no_model_upload: bool = False
@@ -536,7 +559,7 @@ def _validate_cross_field_constraints(config, context):
     train = config["train"]
     if train["render_num_maps"] is not None and train["render_num_maps"] > config["env"]["num_maps"]:
         _raise_config_error(context, "train.render_num_maps", "must not exceed env.num_maps")
-    if not context.startswith("evaluation"):
+    if not context.startswith("evaluation") and not config.get("fastdsac", {}).get("enabled", False):
         for field_name in ("batch_size", "bptt_horizon"):
             if train[field_name] != "auto":
                 _validate_value_constraint(train[field_name], POSITIVE_INT_CONSTRAINT, context, f"train.{field_name}")

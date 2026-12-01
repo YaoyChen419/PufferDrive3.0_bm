@@ -522,7 +522,9 @@ class OpenGigaFlowPlanner(AbstractPlanner):
                 policy=self._policy,
             )
         env_action = cont_action if cont_action is not None else action
-        act = env_action.cpu().numpy().reshape(len(obs), -1)
+        act = opengigaflow.pytorch.clip_continuous_actions(
+            env_action.float().cpu().numpy().reshape(len(obs), -1), self._env.single_action_space
+        )
         return act, obs_tensor, logits, value, entropy, action
 
     def _capture_obs_replay(self, obs, act, obs_tensor, logits, value, entropy, action) -> None:

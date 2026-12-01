@@ -57,10 +57,10 @@ REPLAY_CHUNK_DTYPES = {
     "traffic_i16": np.int16,
     "raw_action": np.float32,
     "clipped_action": np.float32,
-    "value": np.float32,
     "entropy": np.float32,
 }
 OPTIONAL_REPLAY_CHUNK_DTYPES = {
+    "value": np.float32,
     "goals_f32": np.float32,
     "rewards_f32": np.float32,
     "coefs_f32": np.float32,
@@ -940,7 +940,7 @@ self.onmessage = async event => {
         function updatePolicy(frame, agent) {
             if (agent.slot < 0) return;
             const s = frame * H.active_count + agent.slot;
-            refs.polV.textContent = C.value[s].toFixed(3);
+            refs.polV.textContent = C.value ? C.value[s].toFixed(3) : "-";
             refs.polE.textContent = C.entropy[s].toFixed(3);
             const ab = s * refs.actionDims;
             if (refs.discrete) {

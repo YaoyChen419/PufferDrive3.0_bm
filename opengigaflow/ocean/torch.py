@@ -385,3 +385,124 @@ class Drive(nn.Module):
         )
         # low-precision matmul can overshoot the [-1, 1] bounds by an epsilon
         return torch.stack([mean_long_norm, mean_physical[..., 1] / self.action_lat_scale], dim=-1).clamp_(-1.0, 1.0)
+
+
+class FastDSACDriveActor(nn.Module):
+    is_continuous = True
+
+    def __init__(self, backbone, head, fp32_heads):
+        super().__init__()
+        self.backbone = backbone
+        self.head = head
+        self.fp32_heads = fp32_heads
+
+    def forward_features(self, features, *, clip=None):
+        if self.fp32_heads:
+            with torch.autocast(device_type=features.device.type, enabled=False):
+                return self.head(features.float(), clip=clip)
+        return self.head(features, clip=clip)
+
+    def forward(self, observations, *, clip=None):
+        return self.forward_features(self.backbone(observations), clip=clip)
+
+    def get_actions(self, observations, is_deterministic=False):
+        features = self.backbone(observations)
+        if self.fp32_heads:
+            with torch.autocast(device_type=features.device.type, enabled=False):
+                return self.head.get_actions(features.float(), is_deterministic)
+        return self.head.get_actions(features, is_deterministic)
+
+    def forward_eval(self, observations):
+        features = self.backbone(observations)
+        with torch.autocast(device_type=features.device.type, enabled=False) if self.fp32_heads else contextlib.nullcontext():
+            mean, std = self.head.distribution_parameters(features.float() if self.fp32_heads else features)
+        return torch.distributions.Normal(mean, std), None
+
+    def pool_slot_counts(self, observations):
+        return self.backbone.pool_slot_counts(observations)
+
+
+class FastDSACDriveCritic(nn.Module):
+    def __init__(self, backbone, head, fp32_heads):
+        super().__init__()
+        self.backbone = backbone
+        self.head = head
+        self.fp32_heads = fp32_heads
+
+    def forward_features(self, features, actions, *, detach_head=False):
+        if self.fp32_heads:
+            features, actions = features.float(), actions.float()
+        with torch.autocast(device_type=features.device.type, enabled=False) if self.fp32_heads else contextlib.nullcontext():
+            if detach_head:
+                weights = {name: parameter.detach() for name, parameter in self.head.named_parameters()}
+                return torch.func.functional_call(self.head, weights, (features, actions))
+            return self.head(features, actions)
+
+    def forward(self, observations, actions):
+        return self.forward_features(self.backbone(observations), actions)
+
+    def policy_values(self, observations, actions):
+        with torch.no_grad():
+            features = self.backbone(observations)
+        return self.forward_features(features, actions, detach_head=True)
+
+
+class FastDSACIndependentCritic(nn.Module):
+    def __init__(self, qnet1, qnet2):
+        super().__init__()
+        self.qnet1 = qnet1
+        self.qnet2 = qnet2
+
+    def forward(self, observations, actions):
+        return self.qnet1(observations, actions), self.qnet2(observations, actions)
+
+    def policy_values(self, observations, actions):
+        return self.qnet1.policy_values(observations, actions), self.qnet2.policy_values(observations, actions)
+
+
+def build_fastdsac_backbone(env, policy_config, device):
+    encoder_keys = (
+        "ego_input_size", "partner_input_size", "lane_input_size", "boundary_input_size",
+        "traffic_control_input_size", "context_input_size", "backbone_hidden_size", "backbone_num_layers",
+        "encoder_activation", "encoder_layer_norm", "backbone_activation", "backbone_layer_norm",
+        "fused_slot_encoder",
+    )
+    return DriveBackbone(env, **{key: policy_config[key] for key in encoder_keys}).to(device)
+
+
+def build_fastdsac_actor(env, policy_config, args, device):
+    from opengigaflow.fast_dsac import Actor
+
+    backbone = build_fastdsac_backbone(env, policy_config, device)
+    head = Actor(
+        backbone.out_dim, env.single_action_space.shape[0], args.num_envs, args.actor_hidden_dim,
+        std_min=args.std_min, std_max=args.std_max, log_std_init=args.log_std_init, device=device,
+    )
+    return FastDSACDriveActor(backbone, head, policy_config["fp32_heads"])
+
+
+def build_fastdsac_drive(env, policy_config, args, device):
+    from opengigaflow.fast_dsac import Critic, GaussianQNetwork, build_fastdsac
+
+    n_obs = env.single_observation_space.shape[0]
+    n_act = env.single_action_space.shape[0]
+    fp32_heads = policy_config["fp32_heads"]
+
+    def actor_factory():
+        return build_fastdsac_actor(env, policy_config, args, device)
+
+    def critic_factory():
+        backbone = build_fastdsac_backbone(env, policy_config, device)
+        head = Critic(backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device)
+        return FastDSACDriveCritic(backbone, head, fp32_heads)
+
+    def independent_critic_factory():
+        branches = []
+        for _ in range(2):
+            backbone = build_fastdsac_backbone(env, policy_config, device)
+            head = GaussianQNetwork(backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device)
+            branches.append(FastDSACDriveCritic(backbone, head, fp32_heads))
+        return FastDSACIndependentCritic(*branches)
+
+    # critic_factory = independent_critic_factory
+    return build_fastdsac(args, n_obs, n_act, device, actor_factory=actor_factory, critic_factory=critic_factory)

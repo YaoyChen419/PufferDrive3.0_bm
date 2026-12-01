@@ -2,6 +2,7 @@ global-include *.h
 global-include *.cpp
 global-include *.cu
 global-include *.py
+include opengigaflow/fast_dsac.LICENSE
 recursive-include opengigaflow/config *.yaml
 recursive-include opengigaflow/resources *
 recursive-exclude experiments *

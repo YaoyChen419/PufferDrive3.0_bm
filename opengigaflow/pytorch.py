@@ -2,6 +2,8 @@ import numpy as np
 import torch
 from torch.distributions.utils import logits_to_probs
 
+from opengigaflow import APIUsageError
+
 
 numpy_to_torch_dtype_dict = {np.dtype("float32"): torch.float32}
 
@@ -46,19 +48,27 @@ def entropy(logits):
     return -p_log_p.sum(-1)
 
 
+def clip_continuous_actions(actions, action_space):
+    if actions.shape[1:] != action_space.shape:
+        raise APIUsageError(f"Continuous actions must have shape (batch, {action_space.shape}), got {actions.shape}")
+    if not np.isfinite(actions).all():
+        raise APIUsageError("Continuous actions must be finite")
+    return np.ascontiguousarray(np.clip(actions, action_space.low, action_space.high), dtype=action_space.dtype)
+
+
 def sample_logits(logits, action=None, action_selection=ACTION_SELECT_SAMPLE, env_continuous=None, policy=None):
-    if action_selection == ACTION_SELECT_MEAN and not (env_continuous and not policy.is_continuous):
-        raise ValueError("action_selection='mean' requires a discrete policy on a continuous env")
     if isinstance(logits, torch.distributions.Normal):
         batch = logits.loc.shape[0]
         if action is None:
-            action = logits.sample().view(batch, -1)
-            if action_selection != ACTION_SELECT_SAMPLE:
-                action = logits.loc.view(batch, -1)
+            selected = logits.sample() if action_selection == ACTION_SELECT_SAMPLE else logits.loc
+            action = selected.reshape(batch, -1)
 
         log_probs = logits.log_prob(action.view(batch, -1)).sum(1)
         logits_entropy = logits.entropy().view(batch, -1).sum(1)
         return action, log_probs, logits_entropy, None
+
+    if action_selection == ACTION_SELECT_MEAN and not (env_continuous and policy is not None and not policy.is_continuous):
+        raise ValueError("Discrete action means require a continuous environment and a discrete policy")
 
     logits = logits.unsqueeze(0)
 

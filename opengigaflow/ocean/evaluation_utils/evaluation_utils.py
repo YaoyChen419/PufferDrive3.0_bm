@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 import pandas as pd
+import torch
 import yaml
 from omegaconf import OmegaConf
 
@@ -123,7 +124,15 @@ def load_checkpoint_architecture(args):
     if not isinstance(model_path, str) or not model_path.endswith(".pt") or not os.path.isfile(model_path):
         raise opengigaflow.APIUsageError("Benchmark requires a valid load_model_path checkpoint")
     config_path = os.path.join(resolve_run_dir(model_path), "config.yaml")
-    checkpoint_config = drop_retired_settings(_load_yaml_mapping(config_path, "checkpoint config"))
+    if os.path.isfile(config_path):
+        checkpoint_config = _load_yaml_mapping(config_path, "checkpoint config")
+    else:
+        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
+        if not isinstance(checkpoint, dict) or "fastdsac_args" not in checkpoint:
+            raise opengigaflow.APIUsageError(f"Checkpoint config not found: {config_path}")
+        checkpoint_config = _require_mapping(checkpoint.get("config"), "FastDSAC checkpoint config")
+        config_path = os.path.abspath(model_path)
+    checkpoint_config = drop_retired_settings(checkpoint_config)
 
     merged = copy.deepcopy(args)
     merged["policy"].update(_require_mapping(checkpoint_config.get("policy"), "checkpoint config policy"))
@@ -135,6 +144,7 @@ def load_checkpoint_architecture(args):
     if "policy_name" not in checkpoint_config:
         raise opengigaflow.APIUsageError("Checkpoint config is missing policy_name")
     merged["policy_name"] = checkpoint_config["policy_name"]
+    merged["fastdsac"]["enabled"] = checkpoint_config.get("fastdsac", {}).get("enabled", False)
     return merged, config_path
 
 

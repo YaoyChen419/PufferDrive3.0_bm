@@ -582,7 +582,10 @@ class ShadowEgo:
             action, _, entropy, cont_action = opengigaflow.pytorch.sample_logits(
                 logits, action_selection=action_selection, env_continuous=True, policy=self.policy
             )
-        actions = (cont_action if cont_action is not None else action).cpu().numpy().reshape(1, -1)
+        env_action = cont_action if cont_action is not None else action
+        actions = opengigaflow.pytorch.clip_continuous_actions(
+            env_action.float().cpu().numpy().reshape(1, -1), self.env.single_action_space
+        )
         aux = {}
         if self._obs_html is not None:
             aux = self._obs_html.policy_outputs(obs_tensor, logits, value, entropy)

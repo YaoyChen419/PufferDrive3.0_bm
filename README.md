@@ -65,8 +65,9 @@ opengigaflow train train.data_dir=experiments/<run> train.learning_rate=0.001 en
 
 The run folder receives `config.yaml`, the latest checkpoint (`models/`), `trainer_state.pt` and, when training
 ends, `final_model.pt`. `train.data_dir` defaults to `experiments/` itself, and a run started in a folder that
-already holds a `trainer_state.pt` resumes it, so give every run its own folder. `wandb=True` (with
-`wandb_project` and `run_name`) and `tb=True` log to Weights & Biases and TensorBoard.
+already holds a `trainer_state.pt` resumes it, so give every run its own folder. Install the SwanLab
+extra with `uv pip install -e '.[swanlab]'` and enable it with `swanlab=True` (with
+`swanlab_project` and `run_name`). `tb=True` writes local TensorBoard events.
 
 Short local run on a machine without CUDA:
 
