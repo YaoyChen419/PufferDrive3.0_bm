@@ -397,8 +397,15 @@ fastdsac:
   # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
   # Resume uses the saved budget. The learner rounds up to a full collection round.
   total_timesteps: null
-  batch_size: null
+  batch_size: 32768  # Fixed number of transitions per Critic update.
   buffer_size: null
+  gamma: 0.999
+  # Number of consecutive rewards per TD target. Use 3 for the first multi-step comparison.
+  num_steps: 1
+  # Log standard deviation of the Gaussian actor in normalized action units.
+  log_std_min: -5.0
+  log_std_max: 0.0
+  log_std_init: -2.0
   per:
     enabled: false
     alpha: 0.4

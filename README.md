@@ -93,8 +93,11 @@ Use the same `opengigaflow train` entry point with `fastdsac.enabled=true`. Inst
 `swanlab` project extras in the training environment. CUDA training also uses `cuda-bindings` for the
 Tensor Core measurement at startup. Use bindings compatible with the installed CUDA toolkit.
 
+New runs use the FastDSAC head layout with hidden widths `H`, `H // 2` and `H // 4`. The starting
+widths come from `policy.actor_hidden_size` and `policy.critic_hidden_size`, both 256 by default.
+
 The following single-GPU example uses 32 workers, a replay capacity of 64 transitions per agent slot,
-a learning batch of 65,536 and prioritized replay. The shared `train.total_timesteps` is in agent-steps.
+a fixed Critic batch of 32,768 and prioritized replay. The shared `train.total_timesteps` is in agent-steps.
 With this worker count, the 300M budget rounds up to 300,023,808 agent-steps.
 
 ```bash
@@ -108,7 +111,6 @@ OMP_NUM_THREADS=1 SWANLAB_LOGDIR="$LOGDIR" opengigaflow train \
     train.total_timesteps=300000000 \
     vec.num_envs=32 \
     fastdsac.buffer_size=64 \
-    fastdsac.batch_size=65536 \
     fastdsac.per.enabled=true \
     fastdsac.checkpoint_format=weights \
     swanlab_project=opengigaflow \
@@ -120,6 +122,9 @@ the YAML defaults for FP16 replay observations, reward normalization and compila
 `opengigaflow` project and displays `run_name` as the experiment name. Local SwanLab logs go to
 `swanlog/$RUN`, and the final evaluation weights go to `experiments/$RUN/fastdsac_model.pt`.
 Use the default `full` checkpoint format when training state and replay are needed for resuming a run.
+
+For a 3-step comparison, add `fastdsac.num_steps=3` when starting a new run. The default is 1 step.
+The replay builds targets from consecutive transitions and uses the actual length at gaps and episode boundaries.
 
 ## Evaluation
 

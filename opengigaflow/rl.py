@@ -1341,7 +1341,7 @@ def bind_process_to_gpu_numa_node(device_index, local_devices=None):
 
 
 class FastDSACCollector:
-    def __init__(self, vecenv, device):
+    def __init__(self, vecenv, device, *, track_steps=False):
         self.vecenv = vecenv
         self.device = torch.device(device)
         self.action_space = vecenv.single_action_space
@@ -1351,6 +1351,7 @@ class FastDSACCollector:
             raise opengigaflow.APIUsageError("FastDSAC requires bounded actions")
 
         self.pending = np.zeros(vecenv.num_agents, dtype=np.bool_)
+        self.step_ids = np.full(vecenv.num_agents, -1, dtype=np.int64) if track_steps else None
         self.previous_observations = torch.empty(
             (vecenv.num_agents, *vecenv.single_observation_space.shape), dtype=torch.float32, device=self.device
         )
@@ -1358,9 +1359,11 @@ class FastDSACCollector:
             (vecenv.num_agents, *self.action_space.shape), dtype=torch.float32, device=self.device
         )
 
-    def reset(self, seed):
+    def reset(self, seed, *, step_base=-1):
         self.vecenv.async_reset(seed)
         self.pending.fill(False)
+        if self.step_ids is not None:
+            self.step_ids.fill(step_base)
 
     def receive(self):
         from tensordict import TensorDict
@@ -1390,6 +1393,9 @@ class FastDSACCollector:
             batch_size=[transition_ids.size],
             device=self.device,
         )
+        if self.step_ids is not None:
+            self.step_ids[self.agent_ids] += 1
+            transitions["step_ids"] = torch.as_tensor(self.step_ids[transition_ids], device=self.device)
         self.pending[self.agent_ids] = False
         return self.observations, transition_ids, transitions, infos
 
@@ -1633,14 +1639,13 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
 
 def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_round, stats):
     args = learner.args
-    if args.num_steps != 1 or learner.asymmetric_obs or learner.update_stats is not None:
+    if learner.asymmetric_obs or learner.update_stats is not None:
         raise opengigaflow.APIUsageError(
-            "FastDSAC Drive collection requires symmetric observations, one-step TD and disabled running reward normalization"
+            "FastDSAC Drive collection requires symmetric observations and disabled running reward normalization"
         )
 
     num_agents = collector.vecenv.num_agents
     groups = num_agents // collector.vecenv.agents_per_batch
-    samples_per_agent = max(1, args.batch_size // num_agents)
     per = config["fastdsac"]["per"]
     priority_feedback = replay.update_priorities if per["enabled"] else None
     if start_round == stop_round:
@@ -1649,9 +1654,9 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     vecenv = collector.vecenv
     collect_affinity = hasattr(vecenv, "bind_driver_thread")
     timing_stream = torch.cuda.current_stream(collector.device) if monitor.peak_flops_per_second is not None else None
-    collector.reset(config["train"]["seed"])
+    step_base = int(replay.step_ids.max().item()) + 1 if args.num_steps > 1 and start_round else -1
+    collector.reset(config["train"]["seed"], step_base=step_base)
     profile = monitor.profile
-    normalize_rewards = config["train"]["normalize_rewards"]
     for round_index in range(start_round, stop_round + 1):
         if collector.device.type == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
@@ -1697,11 +1702,9 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 for update_index in range(args.num_updates):
                     profile("train_sample", global_step, nest=update_index == 0)
                     if priority_feedback is None:
-                        batch = replay.sample(samples_per_agent)
+                        batch = replay.sample(args.batch_size)
                     else:
-                        batch = replay.sample(samples_per_agent, stats["per_beta"])
-                    if normalize_rewards:
-                        batch["next", "rewards"] = normalize_training_rewards(batch["next", "rewards"])
+                        batch = replay.sample(args.batch_size, stats["per_beta"])
                     batch_count = batch.batch_size[0]
                     stats["sampled_transitions"] += batch_count
                     profile("train_update", global_step)
@@ -1740,6 +1743,11 @@ def train_fastdsac(args, logger=None):
         raise opengigaflow.APIUsageError("Use train.resume_state_path to resume FastDSAC training")
 
     train_config = args["train"]
+    fastdsac_config = args["fastdsac"]
+    defaults = BaseArgs()
+    if fastdsac_config["batch_size"] not in (None, defaults.batch_size):
+        raise opengigaflow.APIUsageError(f"FastDSAC Critic batch size is fixed at {defaults.batch_size}")
+    fastdsac_config["batch_size"] = defaults.batch_size
     run_dir = train_config["data_dir"]
     resume_path = train_config["resume_state_path"]
     if not resume_path:
@@ -1773,9 +1781,6 @@ def train_fastdsac(args, logger=None):
         if use_cuda and hasattr(vecenv, "pin_observations"):
             with torch.cuda.device(device):
                 vecenv.pin_observations()
-        collector = FastDSACCollector(vecenv, device)
-        defaults = BaseArgs()
-        fastdsac_config = args["fastdsac"]
         per = fastdsac_config["per"]
         saved_args = BaseArgs.from_checkpoint(state["model"]["fastdsac_args"]) if state is not None else None
         target_agent_steps = fastdsac_config["total_timesteps"]
@@ -1788,21 +1793,48 @@ def train_fastdsac(args, logger=None):
                 target_agent_steps = saved_args.total_rounds * saved_args.num_envs
         total_rounds = (target_agent_steps + vecenv.num_agents - 1) // vecenv.num_agents
         fastdsac_config["total_timesteps"] = target_agent_steps
-        compact_heads = saved_args is None or saved_args.compact_heads
-        actor_hidden_dim = args["policy"]["actor_hidden_size"] if compact_heads else saved_args.actor_hidden_dim
-        critic_hidden_dim = args["policy"]["critic_hidden_size"] if compact_heads else saved_args.critic_hidden_dim
+        if saved_args is None:
+            compact_heads = False
+            log_std_min = fastdsac_config["log_std_min"]
+            log_std_max = fastdsac_config["log_std_max"]
+            log_std_init = fastdsac_config["log_std_init"]
+            if not (
+                all(math.isfinite(value) for value in (log_std_min, log_std_max, log_std_init))
+                and log_std_min < log_std_max
+                and log_std_min <= log_std_init <= log_std_max
+            ):
+                raise opengigaflow.APIUsageError("FastDSAC log_std bounds must be finite and contain log_std_init")
+            actor_hidden_dim = args["policy"]["actor_hidden_size"]
+            critic_hidden_dim = args["policy"]["critic_hidden_size"]
+            if min(actor_hidden_dim, critic_hidden_dim) < 4:
+                raise opengigaflow.APIUsageError("FastDSAC tapered heads require policy head widths of at least 4")
+        else:
+            compact_heads = saved_args.compact_heads
+            log_std_min = saved_args.std_min
+            log_std_max = saved_args.std_max
+            log_std_init = saved_args.log_std_init
+            actor_hidden_dim = saved_args.actor_hidden_dim
+            critic_hidden_dim = saved_args.critic_hidden_dim
 
-        overrides = {
-            key: fastdsac_config[key]
-            for key in ("batch_size", "buffer_size")
-            if fastdsac_config[key] is not None
-        }
+        gamma = fastdsac_config["gamma"] if saved_args is None else saved_args.gamma
+        num_steps = fastdsac_config["num_steps"] if saved_args is None else saved_args.num_steps
+        fastdsac_config.update(
+            gamma=gamma, num_steps=num_steps, log_std_min=log_std_min, log_std_max=log_std_max, log_std_init=log_std_init
+        )
+        buffer_size = fastdsac_config["buffer_size"]
+        if buffer_size is None:
+            buffer_size = defaults.buffer_size
         learner_args = replace(
             defaults,
-            **overrides,
+            buffer_size=buffer_size,
             num_envs=vecenv.num_agents,
             total_rounds=total_rounds,
+            num_steps=num_steps,
             compact_heads=compact_heads,
+            gamma=gamma,
+            std_min=log_std_min,
+            std_max=log_std_max,
+            log_std_init=log_std_init,
             actor_hidden_dim=actor_hidden_dim,
             critic_hidden_dim=critic_hidden_dim,
             seed=seed,
@@ -1815,6 +1847,9 @@ def train_fastdsac(args, logger=None):
             max_grad_norm=train_config["max_grad_norm"],
         )
 
+        if num_steps > learner_args.buffer_size:
+            raise opengigaflow.APIUsageError("fastdsac.num_steps must not exceed the replay buffer size")
+        collector = FastDSACCollector(vecenv, device, track_steps=num_steps > 1)
         n_obs = vecenv.single_observation_space.shape[0]
         n_act = vecenv.single_action_space.shape[0]
         observation_dtype = getattr(torch, train_config["rollout_dtype"])
@@ -1825,6 +1860,8 @@ def train_fastdsac(args, logger=None):
             learner_args.buffer_size * (2 * n_obs * observation_bytes + (n_act + 1) * float_bytes + 2 * flag_bytes)
             + 2 * flag_bytes
         )
+        if num_steps > 1:
+            replay_bytes += vecenv.num_agents * learner_args.buffer_size * flag_bytes + num_steps * (flag_bytes + float_bytes)
         if per["enabled"]:
             replay_bytes += (vecenv.num_agents * learner_args.buffer_size + 1) * float_bytes
         free_bytes = torch.cuda.mem_get_info(device)[0] if is_cuda_device(device) else psutil.virtual_memory().available
@@ -1836,10 +1873,14 @@ def train_fastdsac(args, logger=None):
 
         learner = drive_torch.build_fastdsac_drive(vecenv.driver_env, args["policy"], learner_args, device)
         replay_args = (vecenv.num_agents, learner_args.buffer_size, n_obs, n_act, device)
+        replay_options = dict(
+            observation_dtype=observation_dtype, n_steps=num_steps, gamma=learner_args.gamma,
+            reward_transform=normalize_training_rewards if train_config["normalize_rewards"] else None,
+        )
         if per["enabled"]:
-            replay = PrioritizedFastDSACReplay(*replay_args, per=per, observation_dtype=observation_dtype)
+            replay = PrioritizedFastDSACReplay(*replay_args, per=per, **replay_options)
         else:
-            replay = FastDSACReplay(*replay_args, observation_dtype=observation_dtype)
+            replay = FastDSACReplay(*replay_args, **replay_options)
         start_round = 0
         best_score = -float("inf")
         stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={})

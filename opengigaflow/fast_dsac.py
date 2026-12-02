@@ -733,10 +733,20 @@ class FastDSACReplay(SimpleReplayBuffer):
         "next_observations", "write_positions", "valid_counts",
     )
 
-    def __init__(self, n_env, buffer_size, n_obs, n_act, device, *, observation_dtype=torch.float32):
+    def __init__(
+        self, n_env, buffer_size, n_obs, n_act, device, *, observation_dtype=torch.float32,
+        n_steps=1, gamma=0.99, reward_transform=None,
+    ):
         super().__init__(
-            n_env, buffer_size, n_obs, n_act, n_obs, device=device, observation_dtype=observation_dtype
+            n_env, buffer_size, n_obs, n_act, n_obs, device=device, observation_dtype=observation_dtype,
+            n_steps=n_steps, gamma=gamma,
         )
+        self.reward_transform = reward_transform
+        if n_steps > 1:
+            self.step_ids = torch.full((n_env, buffer_size), -1, dtype=torch.long, device=device)
+            self.window_offsets = torch.arange(n_steps, device=device)
+            self.reward_discounts = gamma ** self.window_offsets
+            self._checkpoint_fields += ("step_ids",)
         self.write_positions = torch.zeros(n_env, dtype=torch.long, device=device)
         self.valid_counts = torch.zeros(n_env, dtype=torch.long, device=device)
 
@@ -758,42 +768,90 @@ class FastDSACReplay(SimpleReplayBuffer):
         self.rewards[ids, positions] = successor["rewards"]
         self.dones[ids, positions] = successor["dones"]
         self.truncations[ids, positions] = successor["truncations"]
+        if self.n_steps > 1:
+            self.step_ids[ids, positions] = transitions["step_ids"]
         self.write_positions[ids] = (positions + 1) % self.buffer_size
         self.valid_counts[ids] = (self.valid_counts[ids] + 1).clamp_max(self.buffer_size)
         return ids, positions
 
+    def _sample_layout(self, batch_size):
+        ids = self.valid_counts.nonzero().flatten()
+        if ids.numel() == 0:
+            raise ValueError("FastDSAC replay has no valid transitions")
+        samples_per_agent, remainder = divmod(batch_size, ids.numel())
+        extra_rows = None
+        if remainder:
+            extra_rows = torch.randperm(ids.numel(), device=self.device)[:remainder]
+        if samples_per_agent == 0:
+            return ids[extra_rows], 1, None
+        return ids, samples_per_agent, extra_rows
+
+    def _join_draws(self, positions, extra_rows, extra_positions):
+        rows = torch.arange(positions.size(0), device=self.device).repeat_interleave(positions.size(1))
+        rows = torch.cat((rows, extra_rows))
+        positions = torch.cat((positions.flatten(), extra_positions.flatten())).unsqueeze(1)
+        return rows, positions
+
     @torch.no_grad()
     def sample(self, batch_size):
-        ids = self.valid_counts.nonzero().flatten()
+        ids, samples_per_agent, extra_rows = self._sample_layout(batch_size)
         counts = self.valid_counts[ids, None]
-        positions = (torch.rand((ids.numel(), batch_size), dtype=torch.float64, device=self.device) * counts).long()
+        positions = (torch.rand((ids.numel(), samples_per_agent), dtype=torch.float64, device=self.device) * counts).long()
+        if extra_rows is not None:
+            extra_draws = torch.rand((extra_rows.numel(), 1), dtype=torch.float64, device=self.device)
+            extra_positions = (extra_draws * counts[extra_rows]).long()
+            rows, positions = self._join_draws(positions, extra_rows, extra_positions)
+            ids = ids[rows]
         return self._gather(ids, positions)
 
     def _gather(self, ids, positions):
         ids = ids[:, None]
-        dones = self.dones[ids, positions].flatten()
-        return TensorDict(
+        end_positions = positions
+        if self.n_steps > 1:
+            window = (positions.unsqueeze(-1) + self.window_offsets) % self.buffer_size
+            window_ids = ids.unsqueeze(-1)
+            step_ids = self.step_ids[window_ids, window]
+            window_dones = self.dones[window_ids, window]
+            contiguous = step_ids == step_ids[..., :1] + self.window_offsets
+            contiguous[..., 1:] &= ~window_dones[..., :-1].bool()
+            valid = contiguous.cumprod(dim=-1, dtype=torch.int32).bool()
+            effective_n_steps = valid.sum(dim=-1)
+            end_indices = (effective_n_steps - 1).unsqueeze(-1)
+            end_positions = window.gather(-1, end_indices).squeeze(-1)
+            dones = window_dones.gather(-1, end_indices).flatten()
+            rewards = self.rewards[window_ids, window]
+            if self.reward_transform is not None:
+                rewards = self.reward_transform(rewards)
+            rewards = (rewards.masked_fill(~valid, 0) * self.reward_discounts).sum(dim=-1).flatten()
+        else:
+            dones = self.dones[ids, positions].flatten()
+            rewards = self.rewards[ids, positions].flatten()
+            if self.reward_transform is not None:
+                rewards = self.reward_transform(rewards)
+
+        batch = TensorDict(
             {
                 "observations": self.observations[ids, positions].flatten(0, 1).float(),
                 "actions": self.actions[ids, positions].flatten(0, 1),
                 "next": {
-                    "observations": self.next_observations[ids, positions].flatten(0, 1).float(),
-                    "rewards": self.rewards[ids, positions].flatten(),
+                    "observations": self.next_observations[ids, end_positions].flatten(0, 1).float(),
+                    "rewards": rewards,
                     "dones": dones,
-                    "truncations": self.truncations[ids, positions].flatten(),
+                    "truncations": self.truncations[ids, end_positions].flatten(),
                 },
             },
             batch_size=[dones.numel()],
         )
+        if self.n_steps > 1:
+            batch["next", "effective_n_steps"] = effective_n_steps.flatten()
+        return batch
 
 
 class PrioritizedFastDSACReplay(FastDSACReplay):
     _checkpoint_fields = (*FastDSACReplay._checkpoint_fields, "priority_mass", "max_priority_mass")
 
-    def __init__(self, n_env, buffer_size, n_obs, n_act, device, per, *, observation_dtype=torch.float32):
-        super().__init__(
-            n_env, buffer_size, n_obs, n_act, device, observation_dtype=observation_dtype
-        )
+    def __init__(self, n_env, buffer_size, n_obs, n_act, device, per, **replay_options):
+        super().__init__(n_env, buffer_size, n_obs, n_act, device, **replay_options)
         self.alpha = per["alpha"]
         self.epsilon = per["epsilon"]
         self.priority_mass = torch.zeros(n_env, buffer_size, device=device, dtype=torch.float32)
@@ -806,12 +864,18 @@ class PrioritizedFastDSACReplay(FastDSACReplay):
 
     @torch.no_grad()
     def sample(self, batch_size, beta):
-        ids = self.valid_counts.nonzero().flatten()
+        ids, samples_per_agent, extra_rows = self._sample_layout(batch_size)
         mass = self.priority_mass if ids.numel() == self.n_env else self.priority_mass[ids]
         cumulative = mass.cumsum(dim=1, dtype=torch.float64)
         total = cumulative[:, -1:]
-        draws = torch.rand((ids.numel(), batch_size), device=self.device, dtype=cumulative.dtype) * total
+        draws = torch.rand((ids.numel(), samples_per_agent), device=self.device, dtype=cumulative.dtype) * total
         positions = torch.searchsorted(cumulative, draws, right=True)
+        if extra_rows is not None:
+            extra_total = total[extra_rows]
+            extra_draws = torch.rand((extra_rows.numel(), 1), device=self.device, dtype=cumulative.dtype) * extra_total
+            extra_positions = torch.searchsorted(cumulative[extra_rows], extra_draws, right=True)
+            rows, positions = self._join_draws(positions, extra_rows, extra_positions)
+            ids, total = ids[rows], total[rows]
         probabilities = self.priority_mass[ids[:, None], positions] / total
         weights = (self.valid_counts[ids, None] * probabilities).pow(-beta).float()
         del mass, cumulative, total
@@ -1112,7 +1176,9 @@ def build_fastdsac(
                 bootstrap = (~dones).float()
             else:
                 bootstrap = (truncations | ~dones).float()
-            effective_n_steps = data["next"].get("effective_n_steps")
+            effective_n_steps = (
+                data["next"]["effective_n_steps"] if args.num_steps > 1 else data["next"].get("effective_n_steps")
+            )
             discount = one_step_discount if effective_n_steps is None else args.gamma ** effective_n_steps
             with torch.no_grad():
                 next_state_actions, next_log_prob = actor(
