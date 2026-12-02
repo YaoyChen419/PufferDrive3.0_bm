@@ -1498,10 +1498,10 @@ class FastDSACMonitor(TrainingDashboard):
         self.update_flops = 0
         return pooled_flop_utilization_percent([window])
 
-    def report(self, collection_round, stats, *, final=False):
+    def report(self, collection_round, stats, *, should_log):
         self.epoch = collection_round
         self.global_step = stats["agent_steps"]
-        if not final and time.time() <= self.last_log_time + LOG_INTERVAL_SECONDS:
+        if not should_log:
             return
 
         self.stats = opengigaflow.utils.finalize_environment_metrics(self.env_metric_sums)
@@ -1695,6 +1695,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 profile.end()
             profile("train", global_step)
             stats["agent_steps"] += num_agents
+            should_log = round_index == stop_round or time.time() > monitor.last_log_time + LOG_INTERVAL_SECONDS
             if global_step > args.learning_starts and stats["valid_transitions"]:
                 logs = None
                 if priority_feedback is not None:
@@ -1708,7 +1709,10 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                     batch_count = batch.batch_size[0]
                     stats["sampled_transitions"] += batch_count
                     profile("train_update", global_step)
-                    logs = learner.update(batch, global_step, update_index, logs, priority_feedback=priority_feedback)
+                    logs = learner.update(
+                        batch, global_step, update_index, logs, priority_feedback=priority_feedback,
+                        log_target=should_log and update_index == args.num_updates - 1,
+                    )
                     del batch
                     stats["updates"] += 1
                     if events is not None:
@@ -1724,7 +1728,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 monitor.round_events.append(events)
             if profile.stack:
                 profile.end()
-            monitor.report(round_index, stats, final=round_index == stop_round)
+            monitor.report(round_index, stats, should_log=should_log)
             if round_index < stop_round and round_index % config["train"]["checkpoint_interval"] == 0:
                 save_fastdsac_checkpoint(config, learner, replay, round_index, stats, monitor)
 
@@ -1818,8 +1822,10 @@ def train_fastdsac(args, logger=None):
 
         gamma = fastdsac_config["gamma"] if saved_args is None else saved_args.gamma
         num_steps = fastdsac_config["num_steps"] if saved_args is None else saved_args.num_steps
+        policy_noise = fastdsac_config["policy_noise"] if saved_args is None else saved_args.policy_noise
         fastdsac_config.update(
-            gamma=gamma, num_steps=num_steps, log_std_min=log_std_min, log_std_max=log_std_max, log_std_init=log_std_init
+            gamma=gamma, num_steps=num_steps, log_std_min=log_std_min, log_std_max=log_std_max,
+            log_std_init=log_std_init, policy_noise=policy_noise,
         )
         buffer_size = fastdsac_config["buffer_size"]
         if buffer_size is None:
@@ -1835,6 +1841,7 @@ def train_fastdsac(args, logger=None):
             std_min=log_std_min,
             std_max=log_std_max,
             log_std_init=log_std_init,
+            policy_noise=policy_noise,
             actor_hidden_dim=actor_hidden_dim,
             critic_hidden_dim=critic_hidden_dim,
             seed=seed,

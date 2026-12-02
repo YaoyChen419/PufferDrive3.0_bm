@@ -406,6 +406,7 @@ fastdsac:
   log_std_min: -5.0
   log_std_max: 0.0
   log_std_init: -2.0
+  policy_noise: 0.001  # Mean-centered target action radius.
   per:
     enabled: false
     alpha: 0.4

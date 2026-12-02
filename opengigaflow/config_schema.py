@@ -437,6 +437,7 @@ class FastDSACConfig:
     log_std_min: float = -5.0
     log_std_max: float = 0.0
     log_std_init: float = -2.0
+    policy_noise: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.001)
     per: FastDSACPERConfig = field(default_factory=FastDSACPERConfig)
 
 

@@ -1225,8 +1225,10 @@ def build_fastdsac(
                     oldmean_std2, qf2_std, tau_b, qf2_std.device, qf2_std.dtype
                 )
                 alpha = log_alpha.exp().detach()
-                target_q = rewards + bootstrap * discount * (qf_target_next_value - alpha * next_log_prob)
-                target_q_sample = rewards + bootstrap * discount * (qf_target_next_value_sample - alpha * next_log_prob)
+                bootstrap_discount = bootstrap * discount
+                entropy_cost = alpha * next_log_prob
+                target_q = rewards + bootstrap_discount * (qf_target_next_value - entropy_cost)
+                target_q_sample = rewards + bootstrap_discount * (qf_target_next_value_sample - entropy_cost)
                 target_q1_bound = bound_target_q(target_q_sample, qf1, mean_std1)
                 target_q2_bound = bound_target_q(target_q_sample, qf2, mean_std2)
                 qf1_std_detach = torch.clamp(qf1_std, min=0.0).detach()
@@ -1279,7 +1281,7 @@ def build_fastdsac(
             "qf": qf1_target_next_value.mean().detach(),
             "mean_std1": mean_std1.detach(),
             "mean_std2": mean_std2.detach(),
-        }, per_td_errors
+        }, per_td_errors, (bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost)
 
 
     def update_pol(data):
@@ -1363,7 +1365,7 @@ def build_fastdsac(
             return update_index % args.policy_frequency == 1
         return global_step % args.policy_frequency == 0
 
-    def update(data, global_step, update_index, logs_dict=None, *, priority_feedback=None):
+    def update(data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False):
         # update_index is zero-based within the current num_updates block.
         if logs_dict is None:
             logs_dict = TensorDict()
@@ -1380,12 +1382,27 @@ def build_fastdsac(
             )
         raw_rewards = data["next"]["rewards"]
         data["next"]["rewards"] = normalize_reward(raw_rewards)
-        critic_logs, per_td_errors = update_main(data, meanstd["mean_std1"], meanstd["mean_std2"])
+        critic_logs, per_td_errors, target = update_main(data, meanstd["mean_std1"], meanstd["mean_std2"])
         meanstd["mean_std1"] = critic_logs["mean_std1"]
         meanstd["mean_std2"] = critic_logs["mean_std2"]
         logs_dict.update(critic_logs)
         if priority_feedback is not None:
             priority_feedback(data, per_td_errors)
+        if log_target:
+            bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost = target
+            no_bootstrap = ~bootstrap.bool()
+            bootstrap_count = bootstrap.sum()
+            count = bootstrap_count.clamp_min(1)
+            entropy_term = -bootstrap_discount * entropy_cost
+            logs_dict.update({
+                "alpha": alpha,
+                "bootstrap_fraction": bootstrap_count / bootstrap.numel(),
+                "target_log_prob": next_log_prob.masked_fill(no_bootstrap, 0).sum() / count,
+                "target_entropy_term": entropy_term.sum() / count,
+                "target_entropy_term_abs": entropy_term.abs().sum() / count,
+                "target_reward_abs": data["next"]["rewards"].abs().masked_fill(no_bootstrap, 0).sum() / count,
+            })
+        del target
         if actor_update_due(global_step, update_index):
             logs_dict.update(update_pol(data))
         soft_update(qnet, qnet_target, args.tau)
