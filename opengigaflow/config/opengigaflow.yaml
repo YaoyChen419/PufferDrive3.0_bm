@@ -407,6 +407,8 @@ fastdsac:
   log_std_max: 0.0
   log_std_init: -2.0
   policy_noise: 0.001  # Mean-centered target action radius.
+  v_min: -250.0  # Lower bound of the Critic Q mean.
+  v_max: 250.0  # Upper bound of the Critic Q mean.
   per:
     enabled: false
     alpha: 0.4

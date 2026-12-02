@@ -438,6 +438,8 @@ class FastDSACConfig:
     log_std_max: float = 0.0
     log_std_init: float = -2.0
     policy_noise: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.001)
+    v_min: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=-250.0)
+    v_max: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=250.0)
     per: FastDSACPERConfig = field(default_factory=FastDSACPERConfig)
 
 
@@ -661,6 +663,9 @@ def _validate_cross_field_constraints(config, context):
 
 def validate_opengigaflow_config(config, context) -> None:
     _validate_field_constraints(config, OpenGigaFlowConfig, context)
+    fastdsac = config.get("fastdsac", {})
+    if fastdsac.get("enabled") and fastdsac["v_min"] >= fastdsac["v_max"]:
+        _raise_config_error(context, "fastdsac.v_min", "must be less than fastdsac.v_max")
     _validate_cross_field_constraints(config, context)
 
 

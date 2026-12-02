@@ -1823,9 +1823,11 @@ def train_fastdsac(args, logger=None):
         gamma = fastdsac_config["gamma"] if saved_args is None else saved_args.gamma
         num_steps = fastdsac_config["num_steps"] if saved_args is None else saved_args.num_steps
         policy_noise = fastdsac_config["policy_noise"] if saved_args is None else saved_args.policy_noise
+        v_min = fastdsac_config["v_min"] if saved_args is None else saved_args.v_min
+        v_max = fastdsac_config["v_max"] if saved_args is None else saved_args.v_max
         fastdsac_config.update(
             gamma=gamma, num_steps=num_steps, log_std_min=log_std_min, log_std_max=log_std_max,
-            log_std_init=log_std_init, policy_noise=policy_noise,
+            log_std_init=log_std_init, policy_noise=policy_noise, v_min=v_min, v_max=v_max,
         )
         buffer_size = fastdsac_config["buffer_size"]
         if buffer_size is None:
@@ -1842,6 +1844,8 @@ def train_fastdsac(args, logger=None):
             std_max=log_std_max,
             log_std_init=log_std_init,
             policy_noise=policy_noise,
+            v_min=v_min,
+            v_max=v_max,
             actor_hidden_dim=actor_hidden_dim,
             critic_hidden_dim=critic_hidden_dim,
             seed=seed,
