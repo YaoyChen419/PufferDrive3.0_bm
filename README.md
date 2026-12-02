@@ -124,6 +124,8 @@ the YAML defaults for FP16 replay observations, reward normalization and compila
 `swanlog/$RUN`, and the final evaluation weights go to `experiments/$RUN/fastdsac_model.pt`.
 Use the default `full` checkpoint format when training state and replay are needed for resuming a run.
 
+For a new run, `fastdsac.actor_learning_rate=3e-5` sets a constant Actor learning rate.
+
 For a 3-step comparison, add `fastdsac.num_steps=3` when starting a new run. The default is 1 step.
 The replay builds targets from consecutive transitions and uses the actual length at gaps and episode boundaries.
 

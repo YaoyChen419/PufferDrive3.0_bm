@@ -400,6 +400,7 @@ fastdsac:
   total_timesteps: null
   batch_size: 32768  # Fixed number of transitions per Critic update.
   buffer_size: null
+  actor_learning_rate: null  # Optional constant Actor learning rate for new runs.
   gamma: 0.999
   # Number of consecutive rewards per TD target. Use 3 for the first multi-step comparison.
   num_steps: 1

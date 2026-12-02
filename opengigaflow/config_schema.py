@@ -433,6 +433,7 @@ class FastDSACConfig:
     total_timesteps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
     batch_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
     buffer_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    actor_learning_rate: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
     gamma: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.999)
     num_steps: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=1)
     log_std_min: float = -5.0

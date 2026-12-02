@@ -1837,9 +1837,22 @@ def train_fastdsac(args, logger=None):
         buffer_size = fastdsac_config["buffer_size"]
         if buffer_size is None:
             buffer_size = defaults.buffer_size
+        rate_args = defaults if saved_args is None else saved_args
+        actor_rate_override = fastdsac_config["actor_learning_rate"]
+        if saved_args is None and actor_rate_override is not None:
+            rate_args = replace(
+                defaults,
+                actor_learning_rate=actor_rate_override,
+                actor_learning_rate_end=actor_rate_override,
+                alpha_learning_rate_end=defaults.actor_learning_rate_end,
+            )
+        fastdsac_config["actor_learning_rate"] = rate_args.actor_learning_rate
         learner_args = replace(
             defaults,
             buffer_size=buffer_size,
+            actor_learning_rate=rate_args.actor_learning_rate,
+            actor_learning_rate_end=rate_args.actor_learning_rate_end,
+            alpha_learning_rate_end=rate_args.alpha_learning_rate_end,
             num_envs=vecenv.num_agents,
             total_rounds=total_rounds,
             learning_starts=defaults.learning_starts if saved_args is None else saved_args.learning_starts,

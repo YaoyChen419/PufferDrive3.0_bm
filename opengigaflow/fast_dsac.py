@@ -291,6 +291,7 @@ class BaseArgs:
     actor_learning_rate: float = 3e-4
     critic_learning_rate_end: float = 3e-4
     actor_learning_rate_end: float = 3e-4
+    alpha_learning_rate_end: float | None = None
     weight_decay: float = 0.1
 
     # Actor
@@ -1127,10 +1128,13 @@ def build_fastdsac(
         T_max=args.total_rounds,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
+    alpha_learning_rate_end = args.alpha_learning_rate_end
+    if alpha_learning_rate_end is None:
+        alpha_learning_rate_end = args.actor_learning_rate_end
     alpha_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         alpha_optimizer,
         T_max=args.total_rounds,
-        eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
+        eta_min=torch.tensor(alpha_learning_rate_end, device=device),
     )
     policy_noise = args.policy_noise
     one_step_discount = torch.as_tensor(args.gamma, device=device, dtype=torch.float32)
