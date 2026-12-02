@@ -396,14 +396,14 @@ class FastDSACDriveActor(nn.Module):
         self.head = head
         self.fp32_heads = fp32_heads
 
-    def forward_features(self, features, *, clip=None):
+    def forward_features(self, features, *, clip=None, saturation=None):
         if self.fp32_heads:
             with torch.autocast(device_type=features.device.type, enabled=False):
-                return self.head(features.float(), clip=clip)
-        return self.head(features, clip=clip)
+                return self.head(features.float(), clip=clip, saturation=saturation)
+        return self.head(features, clip=clip, saturation=saturation)
 
-    def forward(self, observations, *, clip=None):
-        return self.forward_features(self.backbone(observations), clip=clip)
+    def forward(self, observations, *, clip=None, saturation=None):
+        return self.forward_features(self.backbone(observations), clip=clip, saturation=saturation)
 
     def get_actions(self, observations, is_deterministic=False, *, return_log_prob=True):
         features = self.backbone(observations)

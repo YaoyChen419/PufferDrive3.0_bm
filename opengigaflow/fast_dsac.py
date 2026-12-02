@@ -199,18 +199,25 @@ class Actor(nn.Module):
         self.n_envs = num_envs
         self.device = device
 
-    def distribution_parameters(self, obs):
+    def distribution_parameters(self, obs, *, saturation=None):
         x = self.net(obs)
         mu = self.fc_mu(x)
-        mu = torch.clamp(mu, self.mu_min, self.mu_max)
         log_std = self.fc_log(x)
+        if saturation is not None:
+            mu_raw = mu.detach()
+            log_std_raw = log_std.detach()
+            saturation["mu_saturation_fraction"] = ((mu_raw < self.mu_min) | (mu_raw > self.mu_max)).float().mean()
+            saturation["log_std_saturation_fraction"] = (
+                (log_std_raw < self.std_min) | (log_std_raw > self.std_max)
+            ).float().mean()
+        mu = torch.clamp(mu, self.mu_min, self.mu_max)
         std = torch.clamp(log_std, self.std_min, self.std_max).exp()
         return mu, std
 
     def forward(
-        self, obs: torch.Tensor, is_deterministic=False, clip=None
+        self, obs: torch.Tensor, is_deterministic=False, clip=None, *, saturation=None
     ) -> torch.Tensor:
-        mu, std = self.distribution_parameters(obs)
+        mu, std = self.distribution_parameters(obs, saturation=saturation)
         dist = GaussDistribution(mu, std, self.device)
         if clip is not None:
             if is_deterministic:
@@ -231,6 +238,7 @@ class Actor(nn.Module):
 class FastDSACActor(Protocol):
     def __call__(
         self, observations: torch.Tensor, *, clip: float | None = None,
+        saturation: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
     def get_actions(
@@ -269,7 +277,7 @@ class BaseArgs:
     num_envs: int = 128
     num_eval_envs: int = 128
     total_rounds: int = 100000
-    learning_starts: int = 10
+    learning_starts: int = 126
     num_updates: int = 2
     policy_frequency: int = 2
     batch_size: int = 32768
@@ -1284,7 +1292,8 @@ def build_fastdsac(
         }, per_td_errors, (bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost)
 
 
-    def update_pol(data):
+    def update_pol(data, *, log_actor=False):
+        saturation = {} if log_actor else None
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -1293,7 +1302,10 @@ def build_fastdsac(
                 if envs.asymmetric_obs
                 else data["observations"]
             )
-            new_actions, new_log_prob = actor(data["observations"])
+            if log_actor:
+                new_actions, new_log_prob = actor(data["observations"], saturation=saturation)
+            else:
+                new_actions, new_log_prob = actor(data["observations"])
             (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, new_actions)
             if args.use_cdq:
                 qf_value = torch.minimum(qf1_value, qf2_value)
@@ -1303,6 +1315,9 @@ def build_fastdsac(
             alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy).mean()
             total_loss = actor_loss + alpha_loss
             entropy = -new_log_prob.mean()
+        if log_actor:
+            dq_da, = torch.autograd.grad(qf_value.float().mean(), new_actions, retain_graph=True)
+            saturation["dq_da_norm"] = dq_da.detach().float().norm()
         actor_optimizer.zero_grad(set_to_none=True)
         alpha_optimizer.zero_grad(set_to_none=True)
         scaler.scale(total_loss).backward()
@@ -1331,6 +1346,7 @@ def build_fastdsac(
             "entropy": entropy.detach(),
             "alpha_grad_norm": alpha_grad_norm.detach(),
             "alpha_loss": alpha_loss.detach(),
+            **(saturation or {}),
         }
 
 
@@ -1341,6 +1357,8 @@ def build_fastdsac(
         torch._foreach_mul_(tgt_ps, 1.0 - tau)
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
+    # Keep the action tensor visible to autograd on the sampled diagnostic update.
+    update_pol_diagnostics = update_pol
     if args.compile:
         compile_mode = args.compile_mode
         update_main = torch.compile(update_main, mode=compile_mode)
@@ -1365,7 +1383,9 @@ def build_fastdsac(
             return update_index % args.policy_frequency == 1
         return global_step % args.policy_frequency == 0
 
-    def update(data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False):
+    def update(
+        data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False, log_actor=False
+    ):
         # update_index is zero-based within the current num_updates block.
         if logs_dict is None:
             logs_dict = TensorDict()
@@ -1404,7 +1424,10 @@ def build_fastdsac(
             })
         del target
         if actor_update_due(global_step, update_index):
-            logs_dict.update(update_pol(data))
+            if log_actor:
+                logs_dict.update(update_pol_diagnostics(data, log_actor=True))
+            else:
+                logs_dict.update(update_pol(data))
         soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 

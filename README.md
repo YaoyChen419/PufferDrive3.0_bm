@@ -95,6 +95,7 @@ Tensor Core measurement at startup. Use bindings compatible with the installed C
 
 New runs use the FastDSAC head layout with hidden widths `H`, `H // 2` and `H // 4`. The starting
 widths come from `policy.actor_hidden_size` and `policy.critic_hidden_size`, both 256 by default.
+New FastDSAC runs use `fastdsac.backbone_layer_norm` to enable LayerNorm in both backbones.
 
 The following single-GPU example uses 32 workers, a replay capacity of 64 transitions per agent slot,
 a fixed Critic batch of 32,768 and prioritized replay. The shared `train.total_timesteps` is in agent-steps.

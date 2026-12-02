@@ -393,6 +393,7 @@ eval:
 
 fastdsac:
   enabled: false
+  backbone_layer_norm: true
   checkpoint_format: full
   # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
   # Resume uses the saved budget. The learner rounds up to a full collection round.

@@ -428,6 +428,7 @@ class FastDSACCheckpointFormat(Enum):
 @dataclass
 class FastDSACConfig:
     enabled: bool = False
+    backbone_layer_norm: bool = True
     checkpoint_format: FastDSACCheckpointFormat = FastDSACCheckpointFormat.full
     total_timesteps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
     batch_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)

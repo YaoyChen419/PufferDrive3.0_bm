@@ -1712,6 +1712,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                     logs = learner.update(
                         batch, global_step, update_index, logs, priority_feedback=priority_feedback,
                         log_target=should_log and update_index == args.num_updates - 1,
+                        log_actor=should_log and update_index + args.policy_frequency >= args.num_updates,
                     )
                     del batch
                     stats["updates"] += 1
@@ -1769,6 +1770,10 @@ def train_fastdsac(args, logger=None):
             )
         if state_version != FASTDSAC_TRAINER_STATE_VERSION:
             raise opengigaflow.APIUsageError(f"Not a supported FastDSAC trainer state: {resume_path}")
+
+    if state is not None:
+        fastdsac_config["backbone_layer_norm"] = state["model"]["config"]["policy"]["backbone_layer_norm"]
+    args["policy"]["backbone_layer_norm"] = fastdsac_config["backbone_layer_norm"]
 
     device = torch_device(train_config["device"])
     seed = train_config["seed"]
@@ -1837,6 +1842,7 @@ def train_fastdsac(args, logger=None):
             buffer_size=buffer_size,
             num_envs=vecenv.num_agents,
             total_rounds=total_rounds,
+            learning_starts=defaults.learning_starts if saved_args is None else saved_args.learning_starts,
             num_steps=num_steps,
             compact_heads=compact_heads,
             gamma=gamma,
