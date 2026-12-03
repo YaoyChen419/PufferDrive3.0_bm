@@ -1145,6 +1145,7 @@ PyMODINIT_FUNC PyInit_binding(void) {
     // obs[4] * ACCEL_LONG_NORM = accel_long in m/s^2: co-sim reads the shadow ego's accel intent back from the obs
     PyModule_AddObject(m, "ACCEL_LONG_NORM", PyFloat_FromDouble(fabsf(ACCEL_LONG_LIMIT[0])));
     PyModule_AddObject(m, "ACCEL_LONG_MAX", PyFloat_FromDouble(ACCEL_LONG_LIMIT[1]));
+    PyModule_AddObject(m, "ACCEL_LAT_NORM", PyFloat_FromDouble(ACCEL_LAT_LIMIT[1]));
     PyModule_AddObject(m, "STEERING_LIMIT", PyFloat_FromDouble(STEERING_LIMIT));
     PyModule_AddObject(m, "MAX_BACKWARD_SPEED", PyFloat_FromDouble(MAX_BACKWARD_SPEED));
     PyModule_AddObject(m, "AGENT_STOPPED_SPEED_THRESHOLD", PyFloat_FromDouble(AGENT_STOPPED_SPEED_THRESHOLD));

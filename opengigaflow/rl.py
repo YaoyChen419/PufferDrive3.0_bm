@@ -1425,6 +1425,30 @@ def send_fastdsac_actions(collector, learner, observations):
     collector.send(actions)
 
 
+def fastdsac_drive_action_moments(transitions, action_low, action_high, drive_binding):
+    raw = transitions["actions"]
+    executed = torch.clamp(raw, action_low, action_high)
+    command_long = executed[:, 0] * torch.where(
+        executed[:, 0] < 0, -drive_binding.JERK_LONG[0], drive_binding.JERK_LONG[-1]
+    )
+    command_lat = executed[:, 1] * drive_binding.JERK_LAT[-1]
+    next_data = transitions["next"]
+    # Terminated slots may expose cleared observations. Truncations expose the pre-reset state.
+    observed = ~next_data["dones"].bool() | next_data["truncations"].bool()
+    accel_start = drive_arch.EGO_OBS_ACCEL_LONG_IDX
+    accel_columns = slice(accel_start, accel_start + 2)
+    accel_delta = next_data["observations"][:, accel_columns] - transitions["observations"][:, accel_columns]
+    moments = torch.stack((
+        (raw != executed).sum(dim=0),
+        raw.square().sum(dim=0),
+        executed.square().sum(dim=0),
+        torch.stack((command_long.square().sum(), command_lat.square().sum())),
+        accel_delta.masked_fill(~observed[:, None], 0).square().sum(dim=0),
+        observed.sum().expand(2),
+    ))
+    return moments
+
+
 class FastDSACMonitor(TrainingDashboard):
     progress_label = "Round"
     performance_rows = (
@@ -1498,7 +1522,7 @@ class FastDSACMonitor(TrainingDashboard):
         self.update_flops = 0
         return pooled_flop_utilization_percent([window])
 
-    def report(self, collection_round, stats, *, should_log):
+    def report(self, collection_round, stats, *, should_log, action_metrics=None):
         self.epoch = collection_round
         self.global_step = stats["agent_steps"]
         if not should_log:
@@ -1520,6 +1544,7 @@ class FastDSACMonitor(TrainingDashboard):
             "fastdsac/valid_transitions": int(stats["valid_transitions"]),
             "fastdsac/sampled_transitions": stats["sampled_transitions"],
             "fastdsac/critic_updates": stats["updates"],
+            **(action_metrics or {}),
         }
         mfu_metrics = self.flop_utilization()
         logs.update(mfu_metrics)
@@ -1651,7 +1676,11 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     if start_round == stop_round:
         return
 
+    from opengigaflow.ocean.drive import binding as drive_binding
+
     vecenv = collector.vecenv
+    action_low = torch.as_tensor(collector.action_space.low, device=collector.device)
+    action_high = torch.as_tensor(collector.action_space.high, device=collector.device)
     collect_affinity = hasattr(vecenv, "bind_driver_thread")
     timing_stream = torch.cuda.current_stream(collector.device) if monitor.peak_flops_per_second is not None else None
     step_base = int(replay.step_ids.max().item()) + 1 if args.num_steps > 1 and start_round else -1
@@ -1662,6 +1691,11 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
             torch.compiler.cudagraph_mark_step_begin()
 
         global_step = round_index - 1
+        should_log = round_index > start_round and (
+            round_index == stop_round or time.time() > monitor.last_log_time + LOG_INTERVAL_SECONDS
+        )
+        action_moments = None
+        action_count = 0
         if round_index > start_round:
             profile("eval", global_step)
         events = None
@@ -1681,6 +1715,10 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 if ids.size:
                     replay.extend(ids, transitions)
                     stats["valid_transitions"] += ids.size
+                    if should_log:
+                        action_count += ids.size
+                        moments = fastdsac_drive_action_moments(transitions, action_low, action_high, drive_binding)
+                        action_moments = moments if action_moments is None else action_moments + moments
                 if round_index > start_round:
                     profile("eval_action", global_step)
                 send_fastdsac_actions(collector, learner, observations)
@@ -1695,7 +1733,6 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 profile.end()
             profile("train", global_step)
             stats["agent_steps"] += num_agents
-            should_log = round_index == stop_round or time.time() > monitor.last_log_time + LOG_INTERVAL_SECONDS
             if global_step > args.learning_starts and stats["valid_transitions"]:
                 logs = None
                 if priority_feedback is not None:
@@ -1729,7 +1766,20 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 monitor.round_events.append(events)
             if profile.stack:
                 profile.end()
-            monitor.report(round_index, stats, should_log=should_log)
+            action_metrics = {}
+            if action_moments is not None:
+                clipped, raw_sq, executed_sq, jerk_sq, accel_sq, observed = action_moments.tolist()
+                accel_scales = (drive_binding.ACCEL_LONG_NORM, drive_binding.ACCEL_LAT_NORM)
+                for i, axis in enumerate(("long", "lat")):
+                    action_metrics[f"fastdsac/action_clip_fraction_{axis}"] = clipped[i] / action_count
+                    action_metrics[f"fastdsac/action_raw_rms_{axis}"] = math.sqrt(raw_sq[i] / action_count)
+                    action_metrics[f"fastdsac/action_executed_rms_{axis}"] = math.sqrt(executed_sq[i] / action_count)
+                    action_metrics[f"fastdsac/jerk_command_rms_{axis}_mps3"] = math.sqrt(jerk_sq[i] / action_count)
+                    if observed[i]:
+                        accel_rms = math.sqrt(accel_sq[i] / observed[i]) * accel_scales[i]
+                        action_metrics[f"fastdsac/accel_delta_rms_{axis}_mps2"] = accel_rms
+                        action_metrics[f"fastdsac/observed_jerk_rms_{axis}_mps3"] = accel_rms / config["env"]["dt"]
+            monitor.report(round_index, stats, should_log=should_log, action_metrics=action_metrics)
             if round_index < stop_round and round_index % config["train"]["checkpoint_interval"] == 0:
                 save_fastdsac_checkpoint(config, learner, replay, round_index, stats, monitor)
 

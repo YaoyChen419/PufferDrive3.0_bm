@@ -211,6 +211,10 @@ class Actor(nn.Module):
                 (log_std_raw < self.std_min) | (log_std_raw > self.std_max)
             ).float().mean()
         mu = torch.clamp(mu, self.mu_min, self.mu_max)
+        if saturation is not None:
+            mu_clamped = mu.detach().float()
+            if mu_clamped.shape[-1] == 2:
+                saturation["mu_long"], saturation["mu_lat"] = mu_clamped.mean(dim=0).unbind()
         std = torch.clamp(log_std, self.std_min, self.std_max).exp()
         return mu, std
 
