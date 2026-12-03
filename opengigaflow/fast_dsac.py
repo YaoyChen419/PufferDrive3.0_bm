@@ -58,6 +58,8 @@ class GaussDistribution:
         return self.mean.clamp(-1.0, 1.0)
 
     def kl_divergence(self, other: "GaussDistribution") -> torch.Tensor:
+        if type(self) is not type(other):
+            raise NotImplementedError("KL divergence between Gaussian and Tanh Gaussian is not supported")
         return torch.distributions.kl.kl_divergence(
             self.gauss_distribution, other.gauss_distribution
         )
@@ -73,11 +75,30 @@ class SquashedGaussDistribution(GaussDistribution):
             log_prob = log_prob - cls.transform.log_abs_det_jacobian(latent, action).sum(-1)
         return action, log_prob
 
+    def sample(self):
+        return self.squash(*super().sample())
+
     def rsample(self, *, return_log_prob=True):
         return self.squash(*super().rsample(return_log_prob=return_log_prob))
 
     def rsample_target(self, clip):
         return self.squash(*super().rsample_target(clip))
+
+    def log_prob(self, action) -> torch.Tensor:
+        in_support = action.abs() < 1.0
+        safe_action = action.masked_fill(~in_support, 0.0)
+        latent = self.transform.inv(safe_action)
+        log_prob = self.gauss_distribution.log_prob(latent)
+        log_prob = log_prob - self.transform.log_abs_det_jacobian(latent, safe_action).sum(-1)
+        return log_prob.masked_fill(~in_support.all(dim=-1), -torch.inf)
+
+    def entropy(self):
+        latent = self.gauss_distribution.rsample()
+        log_det = self.transform.log_abs_det_jacobian(latent, self.transform(latent))
+        return self.gauss_distribution.entropy() + log_det.sum(-1)
+
+    def mode(self):
+        return self.transform(self.mean)
 
 
 class GaussianQNetwork(nn.Module):
@@ -185,6 +206,8 @@ class Actor(nn.Module):
     ):
         super().__init__()
         self.n_act = n_act
+        if action_distribution not in ("gaussian", "tanh_gaussian"):
+            raise ValueError(f"Unsupported FastDSAC action distribution {action_distribution!r}")
         self.squashed = action_distribution == "tanh_gaussian"
         self.distribution_cls = SquashedGaussDistribution if self.squashed else GaussDistribution
         if compact_head:
@@ -259,7 +282,8 @@ class Actor(nn.Module):
                 return (mu.tanh() if self.squashed else mu), None
             return dist.rsample_target(clip)
         if is_deterministic:
-            return dist.squash(mu, dist.log_prob(mu)) if self.squashed else (mu, dist.log_prob(mu))
+            latent_log_prob = dist.gauss_distribution.log_prob(mu)
+            return dist.squash(mu, latent_log_prob) if self.squashed else (mu, latent_log_prob)
         return dist.rsample()
 
     def get_actions(self, obs, is_deterministic=False, *, return_log_prob=True):

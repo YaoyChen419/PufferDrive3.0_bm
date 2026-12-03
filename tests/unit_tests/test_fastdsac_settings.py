@@ -5,7 +5,9 @@ import torch
 
 from opengigaflow import APIUsageError, rl
 from opengigaflow.config_schema import validate_opengigaflow_config
-from opengigaflow.fast_dsac import Actor, BaseArgs, Critic, build_fastdsac
+from opengigaflow.fast_dsac import (
+    Actor, BaseArgs, Critic, GaussDistribution, SquashedGaussDistribution, build_fastdsac,
+)
 
 
 @pytest.mark.parametrize(("new_transitions", "utd", "updates"), [
@@ -105,8 +107,11 @@ def test_fixed_temperature_and_old_checkpoint_defaults():
 
     legacy_settings = asdict(BaseArgs())
     legacy_settings.pop("initial_alpha")
+    legacy_settings.pop("action_distribution")
     legacy_settings["target_entropy"] = 0.0
-    assert BaseArgs.from_checkpoint(legacy_settings).target_entropy is None
+    restored = BaseArgs.from_checkpoint(legacy_settings)
+    assert restored.target_entropy is None
+    assert restored.action_distribution == "gaussian"
     args = BaseArgs(
         compile=False, cuda=False, obs_normalization=False, auto_alpha=False,
         initial_alpha=0.01, actor_update_interval=1, alpha_update_interval=1,
@@ -128,3 +133,60 @@ def test_fixed_temperature_and_old_checkpoint_defaults():
     assert "actor_loss" in logs and "alpha_loss" not in logs
     assert len(learner.alpha_optimizer.state) == 0
     torch.testing.assert_close(learner.log_alpha, before)
+
+@pytest.mark.parametrize("sampler", ["sample", "rsample"])
+def test_tanh_gaussian_distribution_uses_action_space(sampler):
+    mean = torch.tensor([[2.0, -2.0]], dtype=torch.float64)
+    std = torch.full_like(mean, 0.15)
+    gaussian = GaussDistribution(mean, std, mean.device)
+    squashed = SquashedGaussDistribution(mean, std, mean.device)
+    reference = torch.distributions.TransformedDistribution(
+        gaussian.gauss_distribution, torch.distributions.TanhTransform()
+    )
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        latent, latent_log_prob = getattr(gaussian, sampler)()
+        torch.manual_seed(7)
+        action, log_prob = getattr(squashed, sampler)()
+        torch.manual_seed(7)
+        expected_entropy = -reference.log_prob(reference.rsample())
+        torch.manual_seed(7)
+        entropy = squashed.entropy()
+
+    assert (latent.abs() > 1).all()
+    torch.testing.assert_close(action, latent.tanh())
+    torch.testing.assert_close(log_prob, reference.log_prob(action))
+    torch.testing.assert_close(squashed.log_prob(action), log_prob)
+    torch.testing.assert_close(squashed.mode(), mean.tanh())
+    torch.testing.assert_close(gaussian.log_prob(latent), latent_log_prob)
+    # The entropy estimator integrates the base Gaussian term analytically.
+    torch.testing.assert_close(entropy, expected_entropy + gaussian.entropy() + latent_log_prob)
+    assert torch.isneginf(squashed.log_prob(torch.tensor([[1.0, 0.0], [2.0, 0.0]]))).all()
+    torch.testing.assert_close(squashed.kl_divergence(squashed), torch.zeros(1, dtype=mean.dtype))
+    for left, right in ((gaussian, squashed), (squashed, gaussian)):
+        with pytest.raises(NotImplementedError):
+            left.kl_divergence(right)
+
+
+@pytest.mark.parametrize("mode", ["tanh_gaussian", "gaussian"])
+def test_fastdsac_deterministic_action_and_log_prob_follow_configured_mode(mode):
+    config = rl.load_config(rl.ENV_NAME, [f"fastdsac.action_distribution={mode}"])
+    args = replace(BaseArgs(), **rl.resolve_fastdsac_settings(config["fastdsac"], BaseArgs()))
+    actor = Actor(3, 2, 1, 8, log_std_init=-2.0, action_distribution=args.action_distribution)
+    with torch.no_grad():
+        actor.fc_mu[-1].weight.zero_()
+        actor.fc_mu[-1].bias.copy_(torch.tensor([12.0, -12.0]))
+        obs = torch.zeros(1, 3)
+        mean, std = actor.distribution_parameters(obs)
+        action, log_prob = actor(obs, is_deterministic=True)
+        deterministic_action, _ = actor.get_actions(obs, is_deterministic=True)
+    torch.testing.assert_close(action, deterministic_action)
+    expected = GaussDistribution(mean, std, mean.device).log_prob(mean)
+    if mode == "tanh_gaussian":
+        expected -= torch.distributions.TanhTransform().log_abs_det_jacobian(mean, action).sum(-1)
+        torch.testing.assert_close(action, mean.tanh())
+    else:
+        torch.testing.assert_close(action, torch.tensor([[1.0, -1.0]]))
+    torch.testing.assert_close(log_prob, expected)
+    assert torch.isfinite(log_prob).all()
