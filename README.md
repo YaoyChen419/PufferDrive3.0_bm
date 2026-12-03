@@ -99,6 +99,14 @@ Each width must be a multiple of 4. Use `fastdsac.actor_hidden_dim=256 fastdsac.
 to reproduce the earlier 256/256 configuration. Checkpoint loading preserves the saved widths.
 New FastDSAC runs use `fastdsac.backbone_layer_norm` to enable LayerNorm in both backbones.
 
+Set `fastdsac.action_distribution=tanh_gaussian` on a fresh run to use an unbounded latent
+mean and squash the sampled action to `[-1, 1]`. The Actor and Alpha use the corrected
+action log density. The target path still applies mean-centered truncation in latent
+space, then applies tanh with its additional Jacobian correction. Deterministic evaluation
+uses `tanh(mu)`. The default `gaussian` retains the earlier behavior. A full checkpoint
+resumes with its saved action distribution and replay convention.
+
+
 The following single-GPU example uses 32 workers, a replay capacity of 64 transitions per agent slot,
 the default Critic batch of 32,768 and prioritized replay. The shared `train.total_timesteps` is in agent-steps.
 With this worker count, the 300M budget rounds up to 300,023,808 agent-steps.

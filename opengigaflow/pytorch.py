@@ -56,7 +56,20 @@ def clip_continuous_actions(actions, action_space):
     return np.ascontiguousarray(np.clip(actions, action_space.low, action_space.high), dtype=action_space.dtype)
 
 
+class TanhNormal(torch.distributions.TransformedDistribution):
+    pass
+
+
 def sample_logits(logits, action=None, action_selection=ACTION_SELECT_SAMPLE, env_continuous=None, policy=None):
+    if isinstance(logits, TanhNormal):
+        if action is None:
+            action = (
+                logits.sample() if action_selection == ACTION_SELECT_SAMPLE
+                else logits.transforms[0](logits.base_dist.loc)
+            )
+        log_probs = logits.log_prob(action).sum(-1)
+        return action, log_probs, -log_probs, None
+
     if isinstance(logits, torch.distributions.Normal):
         batch = logits.loc.shape[0]
         if action is None:

@@ -1413,7 +1413,7 @@ class FastDSACCollector:
 
         valid_ids = self.agent_ids[self.action_masks]
         self.previous_observations[valid_ids] = self.observations[self.action_masks]
-        # Replay and both Q paths use the proposal; Drive receives the bounded control.
+        # Store the policy sample, which is already bounded for tanh_gaussian.
         self.previous_actions[valid_ids] = policy_actions[self.action_masks]
         self.pending[self.agent_ids] = self.action_masks
 
@@ -1847,6 +1847,7 @@ def resolve_fastdsac_settings(config, defaults):
         "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",
         "actor_update_interval", "alpha_update_interval", "target_update_interval",
         "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "reward_scale", "sigma_ema_decay",
+        "action_distribution",
     ):
         if config[field] is not None:
             settings[field] = config[field]

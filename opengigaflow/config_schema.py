@@ -425,8 +425,14 @@ class FastDSACCheckpointFormat(Enum):
     weights = "weights"
 
 
+class FastDSACActionDistribution(Enum):
+    gaussian = "gaussian"
+    tanh_gaussian = "tanh_gaussian"
+
+
 @dataclass
 class FastDSACConfig:
+    action_distribution: FastDSACActionDistribution = FastDSACActionDistribution.gaussian
     enabled: bool = False
     actor_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=512)
     critic_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=1024)

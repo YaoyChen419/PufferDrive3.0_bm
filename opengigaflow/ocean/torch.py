@@ -424,7 +424,12 @@ class FastDSACDriveActor(nn.Module):
         features = self.backbone(observations)
         with torch.autocast(device_type=features.device.type, enabled=False) if self.fp32_heads else contextlib.nullcontext():
             mean, std = self.head.distribution_parameters(features.float() if self.fp32_heads else features)
-        return torch.distributions.Normal(mean, std), None
+        distribution = torch.distributions.Normal(mean, std)
+        if self.head.squashed:
+            distribution = opengigaflow.pytorch.TanhNormal(
+                distribution, torch.distributions.TanhTransform(cache_size=1)
+            )
+        return distribution, None
 
     def pool_slot_counts(self, observations):
         return self.backbone.pool_slot_counts(observations)
@@ -551,7 +556,7 @@ def build_fastdsac_actor(env, policy_config, args, device):
     head = Actor(
         backbone.out_dim, env.single_action_space.shape[0], args.num_envs, args.actor_hidden_dim,
         std_min=args.std_min, std_max=args.std_max, log_std_init=args.log_std_init, device=device,
-        compact_head=args.compact_heads,
+        compact_head=args.compact_heads, action_distribution=args.action_distribution,
     )
     return FastDSACDriveActor(backbone, head, policy_config["fp32_heads"])
 

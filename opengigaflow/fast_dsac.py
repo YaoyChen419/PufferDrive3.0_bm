@@ -12,7 +12,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 from tensordict import TensorDict, from_module
 from torch.amp import GradScaler, autocast
-from torch.distributions import Independent, Normal
+from torch.distributions import Independent, Normal, TanhTransform
 
 
 class GaussDistribution:
@@ -61,6 +61,23 @@ class GaussDistribution:
         return torch.distributions.kl.kl_divergence(
             self.gauss_distribution, other.gauss_distribution
         )
+
+
+class SquashedGaussDistribution(GaussDistribution):
+    transform = TanhTransform()
+
+    @classmethod
+    def squash(cls, latent, log_prob):
+        action = cls.transform(latent)
+        if log_prob is not None:
+            log_prob = log_prob - cls.transform.log_abs_det_jacobian(latent, action).sum(-1)
+        return action, log_prob
+
+    def rsample(self, *, return_log_prob=True):
+        return self.squash(*super().rsample(return_log_prob=return_log_prob))
+
+    def rsample_target(self, clip):
+        return self.squash(*super().rsample_target(clip))
 
 
 class GaussianQNetwork(nn.Module):
@@ -164,9 +181,12 @@ class Actor(nn.Module):
         device: torch.device = None,
         *,
         compact_head: bool = False,
+        action_distribution: str = "gaussian",
     ):
         super().__init__()
         self.n_act = n_act
+        self.squashed = action_distribution == "tanh_gaussian"
+        self.distribution_cls = SquashedGaussDistribution if self.squashed else GaussDistribution
         if compact_head:
             self.net = nn.Sequential(nn.Linear(n_obs, hidden_dim, device=device), nn.GELU())
             self.fc_mu = nn.Sequential(nn.Linear(hidden_dim, n_act, device=device))
@@ -207,18 +227,25 @@ class Actor(nn.Module):
         if saturation is not None:
             mu_raw = mu.detach()
             log_std_raw = log_std.detach()
-            saturation["mu_saturation_fraction"] = ((mu_raw < self.mu_min) | (mu_raw > self.mu_max)).float().mean()
             saturation["mu_raw_abs_mean"] = mu_raw.float().abs().mean()
-            saturation["mu_clamp_grad_pass_fraction"] = 1.0 - saturation["mu_saturation_fraction"]
+            if not self.squashed:
+                saturation["mu_saturation_fraction"] = ((mu_raw < self.mu_min) | (mu_raw > self.mu_max)).float().mean()
+                saturation["mu_clamp_grad_pass_fraction"] = 1.0 - saturation["mu_saturation_fraction"]
             saturation["log_std_saturation_fraction"] = (
                 (log_std_raw < self.std_min) | (log_std_raw > self.std_max)
             ).float().mean()
-        mu = torch.clamp(mu, self.mu_min, self.mu_max)
+        mu = mu.float() if self.squashed else torch.clamp(mu, self.mu_min, self.mu_max)
         if saturation is not None:
-            mu_clamped = mu.detach().float()
-            saturation["mu_clamped_abs_mean"] = mu_clamped.abs().mean()
-            if mu_clamped.shape[-1] == 2:
-                saturation["mu_long"], saturation["mu_lat"] = mu_clamped.mean(dim=0).unbind()
+            mean_action = mu.detach().float()
+            if self.squashed:
+                mean_action = mean_action.tanh()
+                saturation["mu_tanh_near_bound_fraction"] = (mean_action.abs() > 0.99).float().mean()
+            else:
+                saturation["mu_clamped_abs_mean"] = mean_action.abs().mean()
+            if mean_action.shape[-1] == 2:
+                saturation["mu_long"], saturation["mu_lat"] = mean_action.mean(dim=0).unbind()
+        if self.squashed:
+            log_std = log_std.float()
         std = torch.clamp(log_std, self.std_min, self.std_max).exp()
         return mu, std
 
@@ -226,21 +253,20 @@ class Actor(nn.Module):
         self, obs: torch.Tensor, is_deterministic=False, clip=None, *, saturation=None
     ) -> torch.Tensor:
         mu, std = self.distribution_parameters(obs, saturation=saturation)
-        dist = GaussDistribution(mu, std, self.device)
+        dist = self.distribution_cls(mu, std, self.device)
         if clip is not None:
             if is_deterministic:
-                return mu, None
+                return (mu.tanh() if self.squashed else mu), None
             return dist.rsample_target(clip)
         if is_deterministic:
-            actions = mu
-            return actions, dist.log_prob(actions)
+            return dist.squash(mu, dist.log_prob(mu)) if self.squashed else (mu, dist.log_prob(mu))
         return dist.rsample()
 
     def get_actions(self, obs, is_deterministic=False, *, return_log_prob=True):
         mu, std = self.distribution_parameters(obs)
         if is_deterministic:
-            return mu, None
-        return GaussDistribution(mu, std, self.device).rsample(return_log_prob=return_log_prob)
+            return (mu.tanh() if self.squashed else mu), None
+        return self.distribution_cls(mu, std, self.device).rsample(return_log_prob=return_log_prob)
 
 
 class FastDSACActor(Protocol):
@@ -324,6 +350,7 @@ class BaseArgs:
     alpha_max_grad_norm: float | None = None
     initial_alpha: float = 1e-4
     auto_alpha: bool = True
+    action_distribution: str = "gaussian"
     reward_scale: float = 1.0
     sigma_ema_decay: float = 0.995
 

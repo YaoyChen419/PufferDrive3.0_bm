@@ -393,6 +393,7 @@ eval:
 
 fastdsac:
   enabled: false
+  action_distribution: gaussian
   actor_hidden_dim: 512
   critic_hidden_dim: 1024
   backbone_layer_norm: true
