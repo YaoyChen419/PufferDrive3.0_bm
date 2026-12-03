@@ -590,5 +590,7 @@ def build_fastdsac_drive(env, policy_config, args, device):
             branches.append(FastDSACDriveCritic(backbone, head, fp32_heads))
         return FastDSACIndependentCritic(*branches)
 
-    # critic_factory = independent_critic_factory
-    return build_fastdsac(args, n_obs, n_act, device, actor_factory=actor_factory, critic_factory=critic_factory)
+    critic_factories = {"shared": critic_factory, "independent": independent_critic_factory}
+    return build_fastdsac(
+        args, n_obs, n_act, device, actor_factory=actor_factory, critic_factory=critic_factories[args.critic_backbone]
+    )

@@ -430,12 +430,18 @@ class FastDSACActionDistribution(Enum):
     tanh_gaussian = "tanh_gaussian"
 
 
+class FastDSACCriticBackbone(Enum):
+    shared = "shared"
+    independent = "independent"
+
+
 @dataclass
 class FastDSACConfig:
     action_distribution: FastDSACActionDistribution = FastDSACActionDistribution.gaussian
     enabled: bool = False
     actor_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=512)
     critic_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=1024)
+    critic_backbone: FastDSACCriticBackbone = FastDSACCriticBackbone.shared
     backbone_layer_norm: bool = True
     checkpoint_format: FastDSACCheckpointFormat = FastDSACCheckpointFormat.full
     total_timesteps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)

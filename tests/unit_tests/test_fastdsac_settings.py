@@ -193,3 +193,21 @@ def test_fastdsac_deterministic_action_and_log_prob_follow_configured_mode(mode)
         torch.testing.assert_close(action, torch.tensor([[1.0, -1.0]]))
     torch.testing.assert_close(log_prob, expected)
     assert torch.isfinite(log_prob).all()
+
+
+@pytest.mark.parametrize(("mode", "prefixes"), [
+    ("shared", ("head.qnet1", "head.qnet2")),
+    ("independent", ("qnet1.head", "qnet2.head")),
+])
+def test_fastdsac_critic_backbone_cli_and_checkpoint(mode, prefixes):
+    config = rl.load_config(rl.ENV_NAME, [f"fastdsac.critic_backbone={mode}"])
+    defaults = BaseArgs()
+    assert rl.resolve_fastdsac_settings(config["fastdsac"], defaults)["critic_backbone"] == mode
+    legacy = {"total_rounds": 4, "actor_hidden_dim": 32}
+    weights = {"critic": {f"{prefix}.net.0.weight": torch.empty(64, 8) for prefix in prefixes}}
+    restored = BaseArgs.from_checkpoint(legacy, model=weights)
+    assert (restored.critic_backbone, restored.critic_hidden_dim) == (mode, 64)
+
+    conflicting = "independent" if mode == "shared" else "shared"
+    with pytest.raises(ValueError, match="critic_backbone does not match"):
+        BaseArgs.from_checkpoint({**legacy, "critic_backbone": conflicting}, model=weights)

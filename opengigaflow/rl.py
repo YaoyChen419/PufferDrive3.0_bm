@@ -1847,7 +1847,7 @@ def resolve_fastdsac_settings(config, defaults):
         "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",
         "actor_update_interval", "alpha_update_interval", "target_update_interval",
         "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "reward_scale", "sigma_ema_decay",
-        "action_distribution", "weight_decay",
+        "action_distribution", "critic_backbone", "weight_decay",
     ):
         if config[field] is not None:
             settings[field] = config[field]
@@ -1918,6 +1918,7 @@ def train_fastdsac(args, logger=None):
             raise opengigaflow.APIUsageError(f"Not a supported FastDSAC trainer state: {resume_path}")
 
     width_fields = ("actor_hidden_dim", "critic_hidden_dim")
+    network_fields = (*width_fields, "critic_backbone")
     explicit = {arg.partition("=")[0].lstrip("+") for arg in sys.argv[1:] if "=" in arg}
     width_source = {key: "CLI" if f"fastdsac.{key}" in explicit else "fastdsac config" for key in width_fields}
     saved_args = None
@@ -1927,15 +1928,16 @@ def train_fastdsac(args, logger=None):
         saved_args = BaseArgs.from_checkpoint(saved_settings, model=model)
         saved_config = model["config"]["fastdsac"]
         default_config = load_config(ENV_NAME, [])["fastdsac"]
-        for key in width_fields:
-            saved_width = getattr(saved_args, key)
+        for key in network_fields:
+            saved_value = getattr(saved_args, key)
             current = fastdsac_config[key]
-            if current != saved_width and (current != default_config[key] or f"fastdsac.{key}" in explicit):
-                raise opengigaflow.APIUsageError(f"FastDSAC resume requires {key}={saved_width} from the checkpoint")
-            fastdsac_config[key] = saved_width
-            width_source[key] = "checkpoint settings" if key in saved_settings else "checkpoint weights"
+            if current != saved_value and (current != default_config[key] or f"fastdsac.{key}" in explicit):
+                raise opengigaflow.APIUsageError(f"FastDSAC resume requires {key}={saved_value} from the checkpoint")
+            fastdsac_config[key] = saved_value
+            if key in width_fields:
+                width_source[key] = "checkpoint settings" if key in saved_settings else "checkpoint weights"
         for key, value in saved_config.items():
-            if key in ("checkpoint_format", "per", *width_fields) or key not in fastdsac_config:
+            if key in ("checkpoint_format", "per", *network_fields) or key not in fastdsac_config:
                 continue
             current = fastdsac_config[key]
             if current != value and (current != default_config[key] or f"fastdsac.{key}" in explicit):
@@ -1947,7 +1949,7 @@ def train_fastdsac(args, logger=None):
             if current != value and (current != default_config["per"][key] or f"fastdsac.per.{key}" in explicit):
                 raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.per.{key} setting")
             fastdsac_config["per"][key] = value
-        for key in fastdsac_config.keys() - saved_config.keys() - set(width_fields):
+        for key in fastdsac_config.keys() - saved_config.keys() - set(network_fields):
             if fastdsac_config[key] != default_config[key]:
                 raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.{key} setting")
         fastdsac_config["backbone_layer_norm"] = state["model"]["config"]["policy"]["backbone_layer_norm"]

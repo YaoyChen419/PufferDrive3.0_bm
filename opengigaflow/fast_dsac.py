@@ -400,6 +400,7 @@ class BaseArgs:
     v_min: float = -250.0
     v_max: float = 250.0
     critic_hidden_dim: int = 1024
+    critic_backbone: str = "shared"
     actor_hidden_dim: int = 512
     compact_heads: bool = False
     use_cdq: bool = True
@@ -435,9 +436,20 @@ class BaseArgs:
         if settings.get("target_entropy") == 0.0 and "initial_alpha" not in settings:
             settings["target_entropy"] = None
         if model is not None:
+            shared_keys = ("head.qnet1.net.0.weight", "head.qnet2.net.0.weight")
+            independent_keys = ("qnet1.head.net.0.weight", "qnet2.head.net.0.weight")
+            critic_weights = model.get("critic", {})
+            shared = any(key in critic_weights for key in shared_keys)
+            independent = any(key in critic_weights for key in independent_keys)
+            if shared or independent:
+                topology = "independent" if independent else "shared"
+                if (shared and independent) or settings.get("critic_backbone", topology) != topology:
+                    raise ValueError("FastDSAC checkpoint critic_backbone does not match its critic weights")
+                settings["critic_backbone"] = topology
+            critic_keys = independent_keys if settings.get("critic_backbone") == "independent" else shared_keys
             for field, section, keys in (
                 ("actor_hidden_dim", "actor", ("head.net.0.weight",)),
-                ("critic_hidden_dim", "critic", ("head.qnet1.net.0.weight", "head.qnet2.net.0.weight")),
+                ("critic_hidden_dim", "critic", critic_keys),
             ):
                 weights = model.get(section, {})
                 widths = {weights[key].shape[0] for key in keys if key in weights}

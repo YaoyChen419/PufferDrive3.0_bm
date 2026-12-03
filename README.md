@@ -97,7 +97,9 @@ New runs use the FastDSAC head layout with hidden widths `H`, `H // 2` and `H //
 widths come from `fastdsac.actor_hidden_dim` (512) and `fastdsac.critic_hidden_dim` (1024).
 Each width must be a multiple of 4. Use `fastdsac.actor_hidden_dim=256 fastdsac.critic_hidden_dim=256`
 to reproduce the earlier 256/256 configuration. Checkpoint loading preserves the saved widths.
-New FastDSAC runs use `fastdsac.backbone_layer_norm` to enable LayerNorm in both backbones.
+New FastDSAC runs use `fastdsac.backbone_layer_norm` to configure LayerNorm in the Drive backbones.
+Use `fastdsac.critic_backbone=independent` for a separate Drive backbone per Q network.
+The default `shared` uses one critic backbone for both Q heads. Full checkpoints resume with their saved topology.
 
 Set `fastdsac.action_distribution=tanh_gaussian` on a fresh run to use an unbounded latent
 mean and squash the sampled action to `[-1, 1]`. The Actor and Alpha use the corrected

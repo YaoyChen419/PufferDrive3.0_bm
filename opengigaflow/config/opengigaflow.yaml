@@ -396,6 +396,7 @@ fastdsac:
   action_distribution: gaussian
   actor_hidden_dim: 512
   critic_hidden_dim: 1024
+  critic_backbone: shared  # shared or independent per Q network
   backbone_layer_norm: true
   checkpoint_format: full
   # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
