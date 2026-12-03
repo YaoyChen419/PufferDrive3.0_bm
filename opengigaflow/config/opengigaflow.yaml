@@ -446,6 +446,7 @@ fastdsac:
   actor_beta1: null
   actor_beta2: null
   actor_eps: null
+  weight_decay: null  # Shared AdamW decay, overridden by optimizer-specific values.
   actor_weight_decay: null
   critic_beta1: null
   critic_beta2: null

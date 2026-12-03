@@ -36,7 +36,8 @@ def test_hydra_settings_and_update_intervals():
     config = rl.load_config(rl.ENV_NAME, [
         "fastdsac.enabled=true", "fastdsac.utd=2", "fastdsac.batch_size=4096",
         "fastdsac.actor_lr=0.0002", "fastdsac.critic_lr=0.0004", "fastdsac.alpha_lr=0.0006",
-        "fastdsac.actor_lr_end=0.0001", "fastdsac.alpha_weight_decay=0", "fastdsac.critic_beta1=0.8",
+        "fastdsac.actor_lr_end=0.0001", "fastdsac.weight_decay=0.025", "fastdsac.alpha_weight_decay=0",
+        "fastdsac.critic_beta1=0.8",
         "fastdsac.actor_update_interval=2", "fastdsac.alpha_update_interval=3", "fastdsac.target_update_interval=4",
         "fastdsac.n_step=3", "fastdsac.qf_min=-5", "fastdsac.qf_max=10", "fastdsac.per_alpha=0.6",
         "fastdsac.log_std_min_by_action=[-4,-3]", "fastdsac.log_std_max_by_action=[0.1,0.2]",
@@ -62,6 +63,8 @@ def test_hydra_settings_and_update_intervals():
                             (learner.alpha_optimizer, 0.0006)):
         assert optimizer.param_groups[0]["lr"].item() == pytest.approx(rate)
     assert learner.q_optimizer.param_groups[0]["betas"] == (0.8, 0.999)
+    assert learner.actor_optimizer.param_groups[0]["weight_decay"] == 0.025
+    assert learner.q_optimizer.param_groups[0]["weight_decay"] == 0.025
     assert learner.alpha_optimizer.param_groups[0]["weight_decay"] == 0
     assert learner.actor_scheduler.eta_min.item() == pytest.approx(0.0001)
     schedules = [learner.update_schedule(128, i % 5, i) for i in range(1, 13)]
@@ -91,7 +94,7 @@ def test_legacy_and_explicit_defaults():
 
 @pytest.mark.parametrize(("setting", "value"), [
     ("target_tau", "0"), ("sigma_ema_decay", "1.01"), ("alpha_beta2", "1"),
-    ("critic_weight_decay", "-0.1"), ("actor_max_grad_norm", "-1"),
+    ("weight_decay", "-0.1"), ("critic_weight_decay", "-0.1"), ("actor_max_grad_norm", "-1"),
     ("qf_max", "-300"), ("log_std_min_by_action", "[-5]"),
 ])
 def test_invalid_fastdsac_values(setting, value):

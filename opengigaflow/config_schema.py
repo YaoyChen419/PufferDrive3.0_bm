@@ -481,6 +481,7 @@ class FastDSACConfig:
     actor_beta1: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
     actor_beta2: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
     actor_eps: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    weight_decay: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
     actor_weight_decay: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
     critic_beta1: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
     critic_beta2: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
