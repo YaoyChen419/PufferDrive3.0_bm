@@ -191,7 +191,8 @@ class Actor(nn.Module):
         nn.init.uniform_(self.fc_mu[-1].weight, -0.001, 0.001)
         nn.init.zeros_(self.fc_mu[-1].bias)
         nn.init.uniform_(self.fc_log[-1].weight, -0.001, 0.001)
-        nn.init.constant_(self.fc_log[-1].bias, log_std_init)
+        with torch.no_grad():
+            self.fc_log[-1].bias.copy_(torch.as_tensor(log_std_init, device=device))
         self.register_buffer("std_min", torch.as_tensor(std_min, device=device))
         self.register_buffer("std_max", torch.as_tensor(std_max, device=device))
         self.register_buffer("mu_min", torch.as_tensor(-1, device=device))
@@ -207,12 +208,15 @@ class Actor(nn.Module):
             mu_raw = mu.detach()
             log_std_raw = log_std.detach()
             saturation["mu_saturation_fraction"] = ((mu_raw < self.mu_min) | (mu_raw > self.mu_max)).float().mean()
+            saturation["mu_raw_abs_mean"] = mu_raw.float().abs().mean()
+            saturation["mu_clamp_grad_pass_fraction"] = 1.0 - saturation["mu_saturation_fraction"]
             saturation["log_std_saturation_fraction"] = (
                 (log_std_raw < self.std_min) | (log_std_raw > self.std_max)
             ).float().mean()
         mu = torch.clamp(mu, self.mu_min, self.mu_max)
         if saturation is not None:
             mu_clamped = mu.detach().float()
+            saturation["mu_clamped_abs_mean"] = mu_clamped.abs().mean()
             if mu_clamped.shape[-1] == 2:
                 saturation["mu_long"], saturation["mu_lat"] = mu_clamped.mean(dim=0).unbind()
         std = torch.clamp(log_std, self.std_min, self.std_max).exp()
@@ -298,16 +302,48 @@ class BaseArgs:
     alpha_learning_rate_end: float | None = None
     weight_decay: float = 0.1
 
+    utd: float | None = None
+    actor_update_interval: int | None = None
+    alpha_update_interval: int | None = None
+    target_update_interval: int = 1
+    alpha_lr: float | None = None
+    actor_beta1: float = 0.9
+    actor_beta2: float = 0.999
+    actor_eps: float = 1e-8
+    actor_weight_decay: float | None = None
+    critic_beta1: float = 0.9
+    critic_beta2: float = 0.999
+    critic_eps: float = 1e-8
+    critic_weight_decay: float | None = None
+    alpha_beta1: float = 0.9
+    alpha_beta2: float = 0.999
+    alpha_eps: float = 1e-8
+    alpha_weight_decay: float | None = None
+    actor_max_grad_norm: float | None = None
+    critic_max_grad_norm: float | None = None
+    alpha_max_grad_norm: float | None = None
+    initial_alpha: float = 1e-4
+    auto_alpha: bool = True
+    reward_scale: float = 1.0
+    sigma_ema_decay: float = 0.995
+
+    def critic_budget(self, new_transitions, credit):
+        if self.utd is None:
+            return self.num_updates, credit
+        credit += self.utd * new_transitions / self.batch_size
+        updates = int(credit + 1e-12)
+        return updates, max(0.0, credit - updates)
+
     # Actor
-    std_min: float = 0.001
-    std_max: float = 0.4
-    log_std_init: float = 0.0
+    std_min: float | list[float] = 0.001
+    std_max: float | list[float] = 0.4
+    log_std_init: float | list[float] = 0.0
 
     # Mean-centered truncation radius used by FastDSAC
     policy_noise: float = 0.001
 
     use_nact: bool = True
-    target_entropy: float = 0.0
+    target_entropy: float | None = None
 
     # Critic
     v_min: float = -250.0
@@ -341,10 +377,25 @@ class BaseArgs:
     save_interval: int = 20000
 
     @classmethod
-    def from_checkpoint(cls, settings):
+    def from_checkpoint(cls, settings, *, model=None):
         settings = dict(settings)
         if "total_rounds" not in settings:
             settings["total_rounds"] = settings.pop("total_timesteps")
+        if settings.get("target_entropy") == 0.0 and "initial_alpha" not in settings:
+            settings["target_entropy"] = None
+        if model is not None:
+            for field, section, keys in (
+                ("actor_hidden_dim", "actor", ("head.net.0.weight",)),
+                ("critic_hidden_dim", "critic", ("head.qnet1.net.0.weight", "head.qnet2.net.0.weight")),
+            ):
+                weights = model.get(section, {})
+                widths = {weights[key].shape[0] for key in keys if key in weights}
+                if len(widths) > 1 or (widths and field in settings and settings[field] not in widths):
+                    raise ValueError(f"FastDSAC checkpoint {field} does not match its {section} weights")
+                if field not in settings:
+                    if not widths:
+                        raise ValueError(f"Cannot recover FastDSAC {field} from checkpoint weights")
+                    settings[field] = widths.pop()
         return cls(**settings)
 
 
@@ -877,24 +928,24 @@ class PrioritizedFastDSACReplay(FastDSACReplay):
 
     @torch.no_grad()
     def sample(self, batch_size, beta):
-        ids, samples_per_agent, extra_rows = self._sample_layout(batch_size)
-        mass = self.priority_mass if ids.numel() == self.n_env else self.priority_mass[ids]
-        cumulative = mass.cumsum(dim=1, dtype=torch.float64)
-        total = cumulative[:, -1:]
-        draws = torch.rand((ids.numel(), samples_per_agent), device=self.device, dtype=cumulative.dtype) * total
-        positions = torch.searchsorted(cumulative, draws, right=True)
-        if extra_rows is not None:
-            extra_total = total[extra_rows]
-            extra_draws = torch.rand((extra_rows.numel(), 1), device=self.device, dtype=cumulative.dtype) * extra_total
-            extra_positions = torch.searchsorted(cumulative[extra_rows], extra_draws, right=True)
-            rows, positions = self._join_draws(positions, extra_rows, extra_positions)
-            ids, total = ids[rows], total[rows]
-        probabilities = self.priority_mass[ids[:, None], positions] / total
-        weights = (self.valid_counts[ids, None] * probabilities).pow(-beta).float()
-        del mass, cumulative, total
+        valid_count = self.valid_counts.sum()
+        if not valid_count:
+            raise ValueError("FastDSAC replay has no valid transitions")
+
+        mass = self.priority_mass.flatten()
+        cumulative = mass.cumsum(dim=0, dtype=torch.float64)
+        total = cumulative[-1]
+        draws = torch.rand(batch_size, device=self.device, dtype=cumulative.dtype) * total
+        indices = torch.searchsorted(cumulative, draws, right=True)
+        probabilities = mass[indices].to(cumulative.dtype) / total
+        weights = (valid_count * probabilities).pow(-beta).float()
+        del cumulative
+
+        ids = indices // self.buffer_size
+        positions = (indices % self.buffer_size).unsqueeze(1)
         batch = self._gather(ids, positions)
-        batch["per_weights"] = weights.flatten()
-        batch["per_indices"] = (ids[:, None] * self.buffer_size + positions).flatten()
+        batch["per_weights"] = weights
+        batch["per_indices"] = indices
         return batch
 
     @torch.no_grad()
@@ -1102,26 +1153,29 @@ def build_fastdsac(
     qnet_target.load_state_dict(qnet.state_dict())
     policy_q = getattr(qnet, "policy_values", qnet)
     log_alpha = nn.Parameter(
-        torch.log(torch.tensor(0.0001, dtype=torch.float32, device=device))
+        torch.log(torch.tensor(args.initial_alpha, dtype=torch.float32, device=device)),
+        requires_grad=args.auto_alpha,
     )
+    target_entropy = -n_act if args.target_entropy is None else args.target_entropy
 
-    target_entropy = -n_act
+    def make_optimizer(name, parameters, learning_rate):
+        decay = getattr(args, f"{name}_weight_decay")
+        return optim.AdamW(
+            parameters,
+            lr=torch.tensor(learning_rate, device=device),
+            betas=(getattr(args, f"{name}_beta1"), getattr(args, f"{name}_beta2")),
+            eps=getattr(args, f"{name}_eps"),
+            weight_decay=args.weight_decay if decay is None else decay,
+        )
 
-    q_optimizer = optim.AdamW(
-        list(qnet.parameters()),
-        lr=torch.tensor(args.critic_learning_rate, device=device),
-        weight_decay=args.weight_decay,
+    q_optimizer = make_optimizer("critic", qnet.parameters(), args.critic_learning_rate)
+    actor_optimizer = make_optimizer("actor", actor.parameters(), args.actor_learning_rate)
+    alpha_optimizer = make_optimizer(
+        "alpha", [log_alpha], args.critic_learning_rate if args.alpha_lr is None else args.alpha_lr
     )
-    actor_optimizer = optim.AdamW(
-        actor.parameters(),
-        lr=torch.tensor(args.actor_learning_rate, device=device),
-        weight_decay=args.weight_decay,
-    )
-    alpha_optimizer = optim.AdamW(
-        [log_alpha],
-        lr=torch.tensor(args.critic_learning_rate, device=device),
-        weight_decay=args.weight_decay,
-    )
+    actor_clip = args.max_grad_norm if args.actor_max_grad_norm is None else args.actor_max_grad_norm
+    critic_clip = args.max_grad_norm if args.critic_max_grad_norm is None else args.critic_max_grad_norm
+    alpha_clip = args.max_grad_norm if args.alpha_max_grad_norm is None else args.alpha_max_grad_norm
     q_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         q_optimizer,
         T_max=args.total_rounds,
@@ -1233,7 +1287,7 @@ def build_fastdsac(
                     )
             (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, actions)
             with torch.no_grad():
-                tau_b = 0.005
+                tau_b = 0.005 if args.sigma_ema_decay == 0.995 else 1.0 - args.sigma_ema_decay
                 mean_std1 = ema_update_tensor(
                     oldmean_std1, qf1_std, tau_b, qf1_std.device, qf1_std.dtype
                 )
@@ -1283,7 +1337,7 @@ def build_fastdsac(
         if args.use_grad_norm_clipping:
             critic_grad_norm = torch.nn.utils.clip_grad_norm_(
                 qnet.parameters(),
-                max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
+                max_norm=critic_clip if critic_clip > 0 else float("inf"),
             )
         else:
             critic_grad_norm = torch.tensor(0.0, device=device)
@@ -1300,7 +1354,7 @@ def build_fastdsac(
         }, per_td_errors, (bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost)
 
 
-    def update_pol(data, *, log_actor=False):
+    def update_pol(data, *, update_actor, update_alpha, log_actor=False):
         saturation = {} if log_actor else None
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
@@ -1312,16 +1366,23 @@ def build_fastdsac(
             )
             if log_actor:
                 new_actions, new_log_prob = actor(data["observations"], saturation=saturation)
-            else:
+            elif update_actor:
                 new_actions, new_log_prob = actor(data["observations"])
-            (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, new_actions)
-            if args.use_cdq:
-                qf_value = torch.minimum(qf1_value, qf2_value)
             else:
-                qf_value = (qf1_value + qf2_value) / 2.0
-            actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
-            alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy).mean()
-            total_loss = actor_loss + alpha_loss
+                with torch.no_grad():
+                    new_actions, new_log_prob = actor(data["observations"])
+            if update_actor:
+                (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, new_actions)
+                if args.use_cdq:
+                    qf_value = torch.minimum(qf1_value, qf2_value)
+                else:
+                    qf_value = (qf1_value + qf2_value) / 2.0
+                actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
+            if update_alpha:
+                alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy).mean()
+            total_loss = actor_loss + alpha_loss if update_actor and update_alpha else (
+                actor_loss if update_actor else alpha_loss
+            )
             entropy = -new_log_prob.mean()
         if log_actor:
             dq_da, = torch.autograd.grad(qf_value.float().mean(), new_actions, retain_graph=True)
@@ -1329,34 +1390,38 @@ def build_fastdsac(
         actor_optimizer.zero_grad(set_to_none=True)
         alpha_optimizer.zero_grad(set_to_none=True)
         scaler.scale(total_loss).backward()
-        scaler.unscale_(actor_optimizer)
-        if args.use_grad_norm_clipping:
-            actor_grad_norm = torch.nn.utils.clip_grad_norm_(
-                actor.parameters(),
-                max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
+        if log_actor:
+            scaler.unscale_(actor_optimizer)
+            mu_output = tuple(getattr(actor, "head", actor).fc_mu[-1].parameters())
+            mu_output_before = tuple(parameter.detach().clone() for parameter in mu_output)
+            saturation["mu_output_grad_norm"] = torch.cat(
+                [parameter.grad.detach().float().flatten() for parameter in mu_output]
+            ).norm()
+        metrics = {"entropy": entropy.detach(), **(saturation or {})}
+        if update_actor:
+            if not log_actor:
+                scaler.unscale_(actor_optimizer)
+            actor_grad_norm = (
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), actor_clip if actor_clip > 0 else float("inf"))
+                if args.use_grad_norm_clipping else torch.tensor(0.0, device=device)
             )
-        else:
-            actor_grad_norm = torch.tensor(0.0, device=device)
-        scaler.unscale_(alpha_optimizer)
-        if args.use_grad_norm_clipping:
-            alpha_grad_norm = torch.nn.utils.clip_grad_norm_(
-                [log_alpha],
-                max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
+            scaler.step(actor_optimizer)
+            metrics.update(actor_grad_norm=actor_grad_norm.detach(), actor_loss=actor_loss.detach())
+        if update_alpha:
+            scaler.unscale_(alpha_optimizer)
+            alpha_grad_norm = (
+                torch.nn.utils.clip_grad_norm_([log_alpha], alpha_clip if alpha_clip > 0 else float("inf"))
+                if args.use_grad_norm_clipping else torch.tensor(0.0, device=device)
             )
-        else:
-            alpha_grad_norm = torch.tensor(0.0, device=device)
-        scaler.step(actor_optimizer)
-        scaler.step(alpha_optimizer)
+            scaler.step(alpha_optimizer)
+            metrics.update(alpha_grad_norm=alpha_grad_norm.detach(), alpha_loss=alpha_loss.detach())
+        if log_actor:
+            metrics["mu_output_update_norm"] = torch.cat([
+                (parameter.detach() - before).float().flatten()
+                for parameter, before in zip(mu_output, mu_output_before)
+            ]).norm()
         scaler.update()
-        return {
-            "actor_grad_norm": actor_grad_norm.detach(),
-            "actor_loss": actor_loss.detach(),
-            "entropy": entropy.detach(),
-            "alpha_grad_norm": alpha_grad_norm.detach(),
-            "alpha_loss": alpha_loss.detach(),
-            **(saturation or {}),
-        }
-
+        return metrics
 
     @torch.no_grad()
     def soft_update(src, tgt, tau: float):
@@ -1386,13 +1451,23 @@ def build_fastdsac(
 
     meanstd = TensorDict({"mean_std1": None, "mean_std2": None})
 
-    def actor_update_due(global_step, update_index):
+    def update_schedule(global_step, update_index, critic_step):
         if args.num_updates > 1:
-            return update_index % args.policy_frequency == 1
-        return global_step % args.policy_frequency == 0
+            legacy_actor_due = update_index % args.policy_frequency == 1
+        else:
+            legacy_actor_due = global_step % args.policy_frequency == 0
+        actor_interval = args.actor_update_interval
+        alpha_interval = args.alpha_update_interval
+        if args.utd is not None:
+            actor_interval = actor_interval or args.policy_frequency
+            alpha_interval = alpha_interval or args.policy_frequency
+        actor_due = critic_step % actor_interval == 0 if actor_interval else legacy_actor_due
+        alpha_due = critic_step % alpha_interval == 0 if alpha_interval else legacy_actor_due
+        return actor_due, args.auto_alpha and alpha_due, critic_step % args.target_update_interval == 0
 
     def update(
-        data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False, log_actor=False
+        data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False,
+        log_actor=False, critic_step=None, schedule=None,
     ):
         # update_index is zero-based within the current num_updates block.
         if logs_dict is None:
@@ -1409,7 +1484,8 @@ def build_fastdsac(
                 data["next"]["critic_observations"]
             )
         raw_rewards = data["next"]["rewards"]
-        data["next"]["rewards"] = normalize_reward(raw_rewards)
+        rewards = normalize_reward(raw_rewards)
+        data["next"]["rewards"] = rewards if args.reward_scale == 1.0 else rewards * args.reward_scale
         critic_logs, per_td_errors, target = update_main(data, meanstd["mean_std1"], meanstd["mean_std2"])
         meanstd["mean_std1"] = critic_logs["mean_std1"]
         meanstd["mean_std2"] = critic_logs["mean_std2"]
@@ -1431,18 +1507,24 @@ def build_fastdsac(
                 "target_reward_abs": data["next"]["rewards"].abs().masked_fill(no_bootstrap, 0).sum() / count,
             })
         del target
-        if actor_update_due(global_step, update_index):
-            if log_actor:
-                logs_dict.update(update_pol_diagnostics(data, log_actor=True))
-            else:
-                logs_dict.update(update_pol(data))
-        soft_update(qnet, qnet_target, args.tau)
+        if schedule is None:
+            schedule = update_schedule(global_step, update_index, update_index + 1 if critic_step is None else critic_step)
+        actor_due, alpha_due, target_due = schedule
+        if actor_due or alpha_due:
+            diagnostics = log_actor and actor_due
+            policy_update = update_pol_diagnostics if diagnostics else update_pol
+            logs_dict.update(policy_update(
+                data, update_actor=actor_due, update_alpha=alpha_due, log_actor=diagnostics
+            ))
+        if target_due:
+            soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 
     def step_schedulers():
         actor_scheduler.step()
         q_scheduler.step()
-        alpha_scheduler.step()
+        if args.auto_alpha:
+            alpha_scheduler.step()
 
     return SimpleNamespace(
         args=args,
@@ -1474,6 +1556,6 @@ def build_fastdsac(
         normalize_reward=normalize_reward,
         update_stats=update_stats if args.reward_normalization else None,
         update=update,
-        actor_update_due=actor_update_due,
+        update_schedule=update_schedule,
         step_schedulers=step_schedulers,
     )

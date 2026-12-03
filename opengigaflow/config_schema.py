@@ -428,6 +428,8 @@ class FastDSACCheckpointFormat(Enum):
 @dataclass
 class FastDSACConfig:
     enabled: bool = False
+    actor_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=512)
+    critic_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=1024)
     backbone_layer_norm: bool = True
     checkpoint_format: FastDSACCheckpointFormat = FastDSACCheckpointFormat.full
     total_timesteps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
@@ -442,6 +444,51 @@ class FastDSACConfig:
     policy_noise: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.001)
     v_min: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=-250.0)
     v_max: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=250.0)
+    utd: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    num_updates: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    learning_starts: int | None = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=None)
+    actor_update_interval: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    alpha_update_interval: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    target_update_interval: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    target_tau: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    actor_lr: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    critic_lr: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    alpha_lr: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    actor_lr_end: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
+    critic_lr_end: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
+    alpha_lr_end: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
+    bias: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    sigma_ema_decay: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    reward_scale: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    initial_alpha: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    target_entropy: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    n_step: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    qf_min: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    qf_max: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    per_alpha: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    per_beta: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    per_eps: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    per_beta_anneal_steps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    actor_max_grad_norm: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
+    critic_max_grad_norm: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
+    alpha_max_grad_norm: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
+    actor_beta1: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    actor_beta2: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    actor_eps: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    actor_weight_decay: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    critic_beta1: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    critic_beta2: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    critic_eps: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    critic_weight_decay: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    alpha_beta1: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    alpha_beta2: float | None = _constrained_field(PROBABILITY_CONSTRAINT, default=None)
+    alpha_eps: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    alpha_weight_decay: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    log_std_min_by_action: list[float] | None = None
+    log_std_max_by_action: list[float] | None = None
+    log_std_init_by_action: list[float] | None = None
+    use_per: bool | None = None
+    auto_alpha: bool = True
     per: FastDSACPERConfig = field(default_factory=FastDSACPERConfig)
 
 
@@ -505,7 +552,7 @@ def _validate_field_constraints(config, schema, context):
             field_path = f"{schema_path}.{field_name}" if schema_path else field_name
             field_value = current_config[field_name]
             constraint_mode = schema_field.metadata.get("constraint_mode")
-            if constraint_mode is not None:
+            if constraint_mode is not None and (field_value is not None or current_schema is not FastDSACConfig):
                 _validate_value_constraint(field_value, constraint_mode, context, field_path)
             nested_schema = schema_field.type
             if not is_dataclass(nested_schema):
@@ -666,8 +713,41 @@ def _validate_cross_field_constraints(config, context):
 def validate_opengigaflow_config(config, context) -> None:
     _validate_field_constraints(config, OpenGigaFlowConfig, context)
     fastdsac = config.get("fastdsac", {})
-    if fastdsac.get("enabled") and fastdsac["v_min"] >= fastdsac["v_max"]:
-        _raise_config_error(context, "fastdsac.v_min", "must be less than fastdsac.v_max")
+    if fastdsac.get("enabled"):
+        for name in ("actor_hidden_dim", "critic_hidden_dim"):
+            width = fastdsac[name]
+            if width < 4 or width % 4:
+                _raise_config_error(context, f"fastdsac.{name}", "must be at least 4 and divisible by 4")
+        if fastdsac["utd"] is not None and fastdsac["num_updates"] is not None:
+            _raise_config_error(context, "fastdsac.utd", "cannot be combined with fastdsac.num_updates")
+        q_low = fastdsac["v_min"] if fastdsac["qf_min"] is None else fastdsac["qf_min"]
+        q_high = fastdsac["v_max"] if fastdsac["qf_max"] is None else fastdsac["qf_max"]
+        if q_low >= q_high:
+            _raise_config_error(context, "fastdsac.v_min", "Q lower bound must be less than upper bound")
+        for legacy, alias, default in (
+            ("actor_learning_rate", "actor_lr", None), ("num_steps", "n_step", 1),
+            ("v_min", "qf_min", -250.0), ("v_max", "qf_max", 250.0),
+        ):
+            if fastdsac[alias] is not None and fastdsac[legacy] not in (default, fastdsac[alias]):
+                _raise_config_error(context, f"fastdsac.{alias}", f"conflicts with fastdsac.{legacy}")
+        if fastdsac["target_tau"] == 0:
+            _raise_config_error(context, "fastdsac.target_tau", "must be positive")
+        for opt in ("actor", "critic", "alpha"):
+            for name in ("beta1", "beta2", "lr_end", "weight_decay", "max_grad_norm"):
+                key = f"{opt}_{name}"
+                value = fastdsac[key]
+                if value is not None and (value < 0 or (name.startswith("beta") and value >= 1)):
+                    _raise_config_error(context, f"fastdsac.{key}", "must be in [0, 1)" if name.startswith("beta") else "must be nonnegative")
+        limits = []
+        for name in ("min", "max", "init"):
+            field_name = f"log_std_{name}"
+            per_action = fastdsac[f"{field_name}_by_action"]
+            if per_action is not None and len(per_action) != 2:
+                _raise_config_error(context, f"fastdsac.{field_name}_by_action", "requires two values (longitudinal, lateral)")
+            limits.append(per_action if per_action is not None else [fastdsac[field_name]] * 2)
+        for low, high, init in zip(*limits):
+            if not (all(math.isfinite(v) for v in (low, high, init)) and low < high and low <= init <= high):
+                _raise_config_error(context, "fastdsac.log_std_init", "each finite range must contain its initial value")
     _validate_cross_field_constraints(config, context)
 
 

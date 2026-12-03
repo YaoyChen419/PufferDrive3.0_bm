@@ -90,6 +90,23 @@ class DriveBackbone(nn.Module):
         )
         self.obs_valid_count_features = binding.OBS_VALID_COUNT_FEATURES
         self.context_dim = env.num_reward_coefs + env.goal_dim
+        self.observation_block_widths = (
+            self.ego_features_count,
+            self.context_dim,
+            self.obs_slots_partners_n * self.partner_features_count,
+            self.obs_slots_lane_kept * self.lane_features_count,
+            self.obs_slots_boundary_kept * self.boundary_features_count,
+            self.obs_slots_traffic_controls_n * self.traffic_control_features_count,
+            self.obs_valid_count_features,
+        )
+        observation_width = env.single_observation_space.shape[0]
+        block_width = sum(self.observation_block_widths)
+        if block_width != observation_width:
+            raise ValueError(
+                f"Drive observation blocks total {block_width}, expected {observation_width} "
+                f"from observation space (ego, context, partner, lane, boundary, traffic control, "
+                f"counts: {self.observation_block_widths})"
+            )
 
         self.ego_encoder = self._create_encoder(self.ego_features_count, ego_input_size)
         encoders_out = ego_input_size
@@ -132,18 +149,9 @@ class DriveBackbone(nn.Module):
 
     def _slot_observations(self, observations):
         """Column blocks of the flat observations: ego, context, partner, lane, boundary, traffic control, counts."""
-        block_widths = (
-            self.ego_features_count,
-            self.context_dim,
-            self.obs_slots_partners_n * self.partner_features_count,
-            self.obs_slots_lane_kept * self.lane_features_count,
-            self.obs_slots_boundary_kept * self.boundary_features_count,
-            self.obs_slots_traffic_controls_n * self.traffic_control_features_count,
-            self.obs_valid_count_features,
-        )
         blocks = []
         block_start = 0
-        for block_width in block_widths:
+        for block_width in self.observation_block_widths:
             blocks.append(observations[:, block_start : block_start + block_width])
             block_start += block_width
         return blocks
@@ -506,6 +514,24 @@ def fastdsac_matmul_flops(actor, critic, target_critic):
         actor_forward + target_forward + critic_forward + critic_backward,
         actor_forward + actor_backward + policy_critic_flops,
     )
+
+
+def describe_fastdsac_network(learner):
+    def describe(module):
+        return {
+            "linear_layers": [
+                (name, layer.in_features, layer.out_features)
+                for name, layer in module.named_modules() if isinstance(layer, nn.Linear)
+            ],
+            "parameters": sum(parameter.numel() for parameter in module.parameters()),
+        }
+
+    return {
+        "actor_backbone": describe(learner.actor.backbone),
+        "actor_head": describe(learner.actor.head),
+        "critic": describe(learner.qnet),
+        "target_critic_parameters": sum(parameter.numel() for parameter in learner.qnet_target.parameters()),
+    }
 
 
 def build_fastdsac_backbone(env, policy_config, device):

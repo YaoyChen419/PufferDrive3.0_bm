@@ -393,12 +393,14 @@ eval:
 
 fastdsac:
   enabled: false
+  actor_hidden_dim: 512
+  critic_hidden_dim: 1024
   backbone_layer_norm: true
   checkpoint_format: full
   # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
   # Resume uses the saved budget. The learner rounds up to a full collection round.
   total_timesteps: null
-  batch_size: 32768  # Fixed number of transitions per Critic update.
+  batch_size: 32768  # Transitions per Critic update.
   buffer_size: null
   actor_learning_rate: null  # Optional constant Actor learning rate for new runs.
   gamma: 0.999
@@ -411,6 +413,52 @@ fastdsac:
   policy_noise: 0.001  # Mean-centered target action radius.
   v_min: -250.0  # Lower bound of the Critic Q mean.
   v_max: 250.0  # Upper bound of the Critic Q mean.
+  # Null uses the legacy settings unless a target UTD is supplied.
+  utd: null
+  num_updates: null
+  learning_starts: null
+  actor_update_interval: null
+  alpha_update_interval: null
+  target_update_interval: null
+  target_tau: null
+  actor_lr: null
+  critic_lr: null
+  alpha_lr: null
+  actor_lr_end: null
+  critic_lr_end: null
+  alpha_lr_end: null
+  bias: null
+  sigma_ema_decay: null
+  reward_scale: null
+  initial_alpha: null
+  target_entropy: null
+  n_step: null
+  qf_min: null
+  qf_max: null
+  per_alpha: null
+  per_beta: null
+  per_eps: null
+  per_beta_anneal_steps: null
+  actor_max_grad_norm: null
+  critic_max_grad_norm: null
+  alpha_max_grad_norm: null
+  actor_beta1: null
+  actor_beta2: null
+  actor_eps: null
+  actor_weight_decay: null
+  critic_beta1: null
+  critic_beta2: null
+  critic_eps: null
+  critic_weight_decay: null
+  alpha_beta1: null
+  alpha_beta2: null
+  alpha_eps: null
+  alpha_weight_decay: null
+  log_std_min_by_action: null
+  log_std_max_by_action: null
+  log_std_init_by_action: null
+  use_per: null
+  auto_alpha: true
   per:
     enabled: false
     alpha: 0.4

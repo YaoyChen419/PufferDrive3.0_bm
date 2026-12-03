@@ -94,12 +94,41 @@ Use the same `opengigaflow train` entry point with `fastdsac.enabled=true`. Inst
 Tensor Core measurement at startup. Use bindings compatible with the installed CUDA toolkit.
 
 New runs use the FastDSAC head layout with hidden widths `H`, `H // 2` and `H // 4`. The starting
-widths come from `policy.actor_hidden_size` and `policy.critic_hidden_size`, both 256 by default.
+widths come from `fastdsac.actor_hidden_dim` (512) and `fastdsac.critic_hidden_dim` (1024).
+Each width must be a multiple of 4. Use `fastdsac.actor_hidden_dim=256 fastdsac.critic_hidden_dim=256`
+to reproduce the earlier 256/256 configuration. Checkpoint loading preserves the saved widths.
 New FastDSAC runs use `fastdsac.backbone_layer_norm` to enable LayerNorm in both backbones.
 
 The following single-GPU example uses 32 workers, a replay capacity of 64 transitions per agent slot,
-a fixed Critic batch of 32,768 and prioritized replay. The shared `train.total_timesteps` is in agent-steps.
+the default Critic batch of 32,768 and prioritized replay. The shared `train.total_timesteps` is in agent-steps.
 With this worker count, the 300M budget rounds up to 300,023,808 agent-steps.
+
+Set `fastdsac.utd=2.0` to schedule Critic updates from valid transitions inserted after warmup.
+For each round, add `utd * valid_insertions / batch_size` to the update credit and carry the
+fraction forward. Omitting UTD keeps the legacy two Critic updates per round, or the explicit
+`fastdsac.num_updates` value. Use one scheduling mode at a time.
+`fastdsac.learning_starts` retains the existing zero-based collection-round threshold.
+
+In UTD mode, Actor, Alpha and target updates run every 2, 2 and 1 Critic updates by default.
+Override them with `fastdsac.actor_update_interval`, `fastdsac.alpha_update_interval` and
+`fastdsac.target_update_interval`. Increasing Critic throughput at fixed intervals also increases
+the other update counts per environment step. For a controlled comparison, adjust the intervals
+and compare the recorded counts.
+
+Set `fastdsac.actor_lr`, `fastdsac.critic_lr` and `fastdsac.alpha_lr` independently.
+Each has optional `*_lr_end`, `*_beta1`, `*_beta2`, `*_eps`, `*_weight_decay` and
+`*_max_grad_norm` overrides. An explicit start rate with no end rate stays constant.
+The reward scale multiplies the existing transformed rewards, and the default is 1.
+Use `log_std_min_by_action`, `log_std_max_by_action`, and `log_std_init_by_action`
+for longitudinal/lateral overrides. `qf_min`/`qf_max` are aliases for Q mean bounds
+`v_min`/`v_max`, and `n_step` is an alias for `num_steps`. PER importance weights
+apply to the Critic. Actor and Alpha importance weighting is not implemented.
+
+The terminal prints the resolved learner parameters, and SwanLab logs the same settings.
+The UTD logs distinguish valid insertions, nominal agent slots, sampled transitions, and actual
+updates. `fastdsac/utd/actual` refers to the reported collection round.
+A full checkpoint saves update credit and counts with the replay, optimizers and networks.
+
 
 ```bash
 RUN="fastdsac-w32-buf64-head256-per-300m-$(date +%Y%m%d-%H%M%S)"

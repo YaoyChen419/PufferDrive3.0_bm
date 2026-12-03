@@ -76,7 +76,7 @@ from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME  # noqa: E402
 # assumes the op was built with its CUDA kernel whenever torch finds a CUDA / HIP toolkit at import (as setup.py does)
 ADVANTAGE_CUDA = bool(CUDA_HOME or ROCM_HOME)
 TRAINER_STATE_VERSION = 2
-FASTDSAC_TRAINER_STATE_VERSION = 2
+FASTDSAC_TRAINER_STATE_VERSION = 3
 HIDDEN_DASHBOARD_METRICS = {
     "comfort_score",
     "driving_direction_score",
@@ -1379,6 +1379,7 @@ class FastDSACCollector:
         transition_ids = self.agent_ids[rows]
         terminal = np.asarray(terminals[rows], dtype=np.bool_)
         truncated = np.asarray(truncations[rows], dtype=np.bool_)
+        next_invalid = ~self.action_masks[rows]
         transitions = TensorDict(
             {
                 "observations": self.previous_observations[transition_ids],
@@ -1386,7 +1387,7 @@ class FastDSACCollector:
                 "next": {
                     "observations": self.observations[rows],
                     "rewards": torch.as_tensor(rewards[rows], dtype=torch.float32, device=self.device),
-                    "dones": torch.as_tensor(terminal | truncated, dtype=torch.long, device=self.device),
+                    "dones": torch.as_tensor(terminal | truncated | next_invalid, dtype=torch.long, device=self.device),
                     "truncations": torch.as_tensor(truncated & ~terminal, dtype=torch.long, device=self.device),
                 },
             },
@@ -1472,6 +1473,9 @@ class FastDSACMonitor(TrainingDashboard):
             "critic": learner.q_optimizer,
             "alpha": learner.alpha_optimizer,
         }
+        self.batch_size = learner.args.batch_size
+        self.collection_slots = collector.vecenv.num_agents
+        self.target_utd = learner.args.utd
         self.model_size = sum(
             parameter.numel()
             for model in (learner.actor, learner.qnet)
@@ -1544,11 +1548,27 @@ class FastDSACMonitor(TrainingDashboard):
             "fastdsac/valid_transitions": int(stats["valid_transitions"]),
             "fastdsac/sampled_transitions": stats["sampled_transitions"],
             "fastdsac/critic_updates": stats["updates"],
+            "fastdsac/utd/actual": (
+                stats["utd_critic_updates"] * self.batch_size / stats["utd_new_transitions"]
+                if stats["utd_new_transitions"] else 0.0
+            ),
+            "fastdsac/utd/critic_updates": stats["utd_critic_updates"],
+            "fastdsac/utd/new_transitions": stats["utd_new_transitions"],
+            "fastdsac/utd/agent_slots": self.collection_slots,
+            "fastdsac/utd/sampled_transitions": stats["utd_critic_updates"] * self.batch_size,
+            "fastdsac/utd/batch_size": self.batch_size,
+            "fastdsac/utd/update_credit": stats["update_credit"],
+            "fastdsac/updates/actor_updates": stats["actor_updates"],
+            "fastdsac/updates/critic_updates": stats["updates"],
+            "fastdsac/updates/alpha_updates": stats["alpha_updates"],
+            "fastdsac/updates/target_updates": stats["target_updates"],
             **(action_metrics or {}),
         }
         mfu_metrics = self.flop_utilization()
         logs.update(mfu_metrics)
         self.mfu = mfu_metrics.get("MFU")
+        if self.target_utd is not None:
+            logs["fastdsac/utd/target"] = self.target_utd
         if "per_beta" in stats:
             logs["fastdsac/per_beta"] = stats["per_beta"]
         self.logger.log(logs, self.global_step)
@@ -1618,7 +1638,7 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
 
     model = state["model"]
     learner_args = asdict(learner.args)
-    saved_args = asdict(BaseArgs.from_checkpoint(model["fastdsac_args"]))
+    saved_args = asdict(BaseArgs.from_checkpoint(model["fastdsac_args"], model=model))
     if not learner_args["compile"] and not saved_args["compile"]:
         saved_args = {**saved_args, "compile_mode": learner_args["compile_mode"]}
     if saved_args != learner_args:
@@ -1627,6 +1647,9 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
         if model["config"][section] != args[section]:
             raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved {section} configuration")
 
+    for key in ("rollout_dtype", "normalize_rewards"):
+        if model["config"]["train"][key] != args["train"][key]:
+            raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved train.{key} setting")
     per = args["fastdsac"]["per"]
     saved_per = model["config"].get("fastdsac", {}).get("per", {"enabled": False})
     if per["enabled"] != saved_per["enabled"] or (per["enabled"] and per != saved_per):
@@ -1659,7 +1682,12 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
             learner.meanstd[name] = value.to(learner.device)
     replay.restore_checkpoint_state(state["replay"])
     restore_rng_state(state["rng_state"])
-    return state["collection_round"], model["stats"]
+    stats = model["stats"]
+    stats.setdefault("update_credit", 0.0)
+    stats.setdefault("actor_updates", stats["updates"] // 2)
+    stats.setdefault("alpha_updates", stats["actor_updates"])
+    stats.setdefault("target_updates", stats["updates"])
+    return state["collection_round"], stats
 
 
 def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_round, stats):
@@ -1696,6 +1724,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
         )
         action_moments = None
         action_count = 0
+        new_transitions = 0
         if round_index > start_round:
             profile("eval", global_step)
         events = None
@@ -1714,6 +1743,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 accumulate_training_infos(monitor.env_metric_sums, infos)
                 if ids.size:
                     replay.extend(ids, transitions)
+                    new_transitions += ids.size
                     stats["valid_transitions"] += ids.size
                     if should_log:
                         action_count += ids.size
@@ -1733,11 +1763,25 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 profile.end()
             profile("train", global_step)
             stats["agent_steps"] += num_agents
+            stats["utd_new_transitions"] = new_transitions
+            stats["utd_critic_updates"] = 0
             if global_step > args.learning_starts and stats["valid_transitions"]:
+                updates, stats["update_credit"] = args.critic_budget(new_transitions, stats["update_credit"])
                 logs = None
-                if priority_feedback is not None:
-                    stats["per_beta"] = per["beta0"] + (1.0 - per["beta0"]) * round_index / args.total_rounds
-                for update_index in range(args.num_updates):
+                if priority_feedback is not None and updates:
+                    anneal_steps = config["fastdsac"]["per_beta_anneal_steps"]
+                    progress = (
+                        round_index / args.total_rounds if anneal_steps is None
+                        else min(1.0, stats["agent_steps"] / anneal_steps)
+                    )
+                    stats["per_beta"] = per["beta0"] + (1.0 - per["beta0"]) * progress
+                actor_log_index = None
+                if should_log:
+                    actor_log_index = next((
+                        index for index in reversed(range(updates))
+                        if learner.update_schedule(global_step, index, stats["updates"] + index + 1)[0]
+                    ), None)
+                for update_index in range(updates):
                     profile("train_sample", global_step, nest=update_index == 0)
                     if priority_feedback is None:
                         batch = replay.sample(args.batch_size)
@@ -1746,20 +1790,28 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                     batch_count = batch.batch_size[0]
                     stats["sampled_transitions"] += batch_count
                     profile("train_update", global_step)
+                    schedule = learner.update_schedule(global_step, update_index, stats["updates"] + 1)
+                    actor_due, alpha_due, target_due = schedule
                     logs = learner.update(
                         batch, global_step, update_index, logs, priority_feedback=priority_feedback,
-                        log_target=should_log and update_index == args.num_updates - 1,
-                        log_actor=should_log and update_index + args.policy_frequency >= args.num_updates,
+                        log_target=should_log and update_index == updates - 1,
+                        log_actor=update_index == actor_log_index,
+                        schedule=schedule,
                     )
                     del batch
                     stats["updates"] += 1
+                    stats["utd_critic_updates"] += 1
+                    stats["actor_updates"] += int(actor_due)
+                    stats["alpha_updates"] += int(alpha_due)
+                    stats["target_updates"] += int(target_due)
                     if events is not None:
                         flops_per_transition = monitor.critic_flops_per_transition
-                        if learner.actor_update_due(global_step, update_index):
+                        if actor_due:
                             flops_per_transition += monitor.actor_flops_per_transition
                         monitor.update_flops += batch_count * flops_per_transition
-                stats["losses"] = logs
-                profile("train_misc", global_step)
+                if logs is not None:
+                    stats["losses"] = logs
+                    profile("train_misc", global_step)
             learner.step_schedulers()
             if events is not None:
                 events[2].record(timing_stream)
@@ -1784,6 +1836,52 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 save_fastdsac_checkpoint(config, learner, replay, round_index, stats, monitor)
 
 
+def resolve_fastdsac_settings(config, defaults):
+    per = config["per"]
+    for alias, field in (("use_per", "enabled"), ("per_alpha", "alpha"), ("per_beta", "beta0"), ("per_eps", "epsilon")):
+        if config[alias] is not None:
+            per[field] = config[alias]
+
+    settings = {}
+    for field in (
+        "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",
+        "actor_update_interval", "alpha_update_interval", "target_update_interval",
+        "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "reward_scale", "sigma_ema_decay",
+    ):
+        if config[field] is not None:
+            settings[field] = config[field]
+    for first, alias, field in (
+        ("num_steps", "n_step", "num_steps"), ("v_min", "qf_min", "v_min"), ("v_max", "qf_max", "v_max"),
+        ("actor_learning_rate", "actor_lr", "actor_learning_rate"),
+    ):
+        value = config[first] if config[alias] is None else config[alias]
+        if value is not None:
+            settings[field] = value
+    for name, field in (("min", "std_min"), ("max", "std_max"), ("init", "log_std_init")):
+        key = f"log_std_{name}"
+        settings[field] = config[key] if config[f"{key}_by_action"] is None else config[f"{key}_by_action"]
+    settings["policy_noise"] = config["policy_noise"]
+    for key, field in (("target_tau", "tau"), ("critic_lr", "critic_learning_rate"), ("alpha_lr", "alpha_lr")):
+        if config[key] is not None:
+            settings[field] = config[key]
+    for opt in ("actor", "critic", "alpha"):
+        for parameter in ("beta1", "beta2", "eps", "weight_decay", "max_grad_norm"):
+            key = f"{opt}_{parameter}"
+            if config[key] is not None:
+                settings[key] = config[key]
+        start_field = f"{opt}_learning_rate" if opt != "alpha" else "alpha_lr"
+        end = config[f"{opt}_lr_end"]
+        if end is None:
+            end = settings.get(start_field)
+        if end is not None:
+            settings[f"{opt}_learning_rate_end"] = end
+    if "alpha_learning_rate_end" not in settings:
+        settings["alpha_learning_rate_end"] = defaults.actor_learning_rate_end
+    if settings.get("alpha_lr") is None:
+        settings["alpha_lr"] = defaults.critic_learning_rate
+    return settings
+
+
 def train_fastdsac(args, logger=None):
     from dataclasses import asdict, replace
 
@@ -1800,9 +1898,6 @@ def train_fastdsac(args, logger=None):
     train_config = args["train"]
     fastdsac_config = args["fastdsac"]
     defaults = BaseArgs()
-    if fastdsac_config["batch_size"] not in (None, defaults.batch_size):
-        raise opengigaflow.APIUsageError(f"FastDSAC Critic batch size is fixed at {defaults.batch_size}")
-    fastdsac_config["batch_size"] = defaults.batch_size
     run_dir = train_config["data_dir"]
     resume_path = train_config["resume_state_path"]
     if not resume_path:
@@ -1818,10 +1913,42 @@ def train_fastdsac(args, logger=None):
                 "This FastDSAC trainer state stores clipped replay actions. "
                 "Start a new run with a fresh replay buffer for policy actions."
             )
-        if state_version != FASTDSAC_TRAINER_STATE_VERSION:
+        if state_version not in (2, FASTDSAC_TRAINER_STATE_VERSION):
             raise opengigaflow.APIUsageError(f"Not a supported FastDSAC trainer state: {resume_path}")
 
+    width_fields = ("actor_hidden_dim", "critic_hidden_dim")
+    explicit = {arg.partition("=")[0].lstrip("+") for arg in sys.argv[1:] if "=" in arg}
+    width_source = {key: "CLI" if f"fastdsac.{key}" in explicit else "fastdsac config" for key in width_fields}
+    saved_args = None
     if state is not None:
+        model = state["model"]
+        saved_settings = model["fastdsac_args"]
+        saved_args = BaseArgs.from_checkpoint(saved_settings, model=model)
+        saved_config = model["config"]["fastdsac"]
+        default_config = load_config(ENV_NAME, [])["fastdsac"]
+        for key in width_fields:
+            saved_width = getattr(saved_args, key)
+            current = fastdsac_config[key]
+            if current != saved_width and (current != default_config[key] or f"fastdsac.{key}" in explicit):
+                raise opengigaflow.APIUsageError(f"FastDSAC resume requires {key}={saved_width} from the checkpoint")
+            fastdsac_config[key] = saved_width
+            width_source[key] = "checkpoint settings" if key in saved_settings else "checkpoint weights"
+        for key, value in saved_config.items():
+            if key in ("checkpoint_format", "per", *width_fields) or key not in fastdsac_config:
+                continue
+            current = fastdsac_config[key]
+            if current != value and (current != default_config[key] or f"fastdsac.{key}" in explicit):
+                raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.{key} setting")
+            fastdsac_config[key] = value
+        saved_per = saved_config["per"]
+        for key, value in saved_per.items():
+            current = fastdsac_config["per"][key]
+            if current != value and (current != default_config["per"][key] or f"fastdsac.per.{key}" in explicit):
+                raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.per.{key} setting")
+            fastdsac_config["per"][key] = value
+        for key in fastdsac_config.keys() - saved_config.keys() - set(width_fields):
+            if fastdsac_config[key] != default_config[key]:
+                raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.{key} setting")
         fastdsac_config["backbone_layer_norm"] = state["model"]["config"]["policy"]["backbone_layer_norm"]
     args["policy"]["backbone_layer_norm"] = fastdsac_config["backbone_layer_norm"]
 
@@ -1841,7 +1968,6 @@ def train_fastdsac(args, logger=None):
             with torch.cuda.device(device):
                 vecenv.pin_observations()
         per = fastdsac_config["per"]
-        saved_args = BaseArgs.from_checkpoint(state["model"]["fastdsac_args"]) if state is not None else None
         target_agent_steps = fastdsac_config["total_timesteps"]
         if target_agent_steps is None:
             if saved_args is None:
@@ -1852,71 +1978,12 @@ def train_fastdsac(args, logger=None):
                 target_agent_steps = saved_args.total_rounds * saved_args.num_envs
         total_rounds = (target_agent_steps + vecenv.num_agents - 1) // vecenv.num_agents
         fastdsac_config["total_timesteps"] = target_agent_steps
-        if saved_args is None:
-            compact_heads = False
-            log_std_min = fastdsac_config["log_std_min"]
-            log_std_max = fastdsac_config["log_std_max"]
-            log_std_init = fastdsac_config["log_std_init"]
-            if not (
-                all(math.isfinite(value) for value in (log_std_min, log_std_max, log_std_init))
-                and log_std_min < log_std_max
-                and log_std_min <= log_std_init <= log_std_max
-            ):
-                raise opengigaflow.APIUsageError("FastDSAC log_std bounds must be finite and contain log_std_init")
-            actor_hidden_dim = args["policy"]["actor_hidden_size"]
-            critic_hidden_dim = args["policy"]["critic_hidden_size"]
-            if min(actor_hidden_dim, critic_hidden_dim) < 4:
-                raise opengigaflow.APIUsageError("FastDSAC tapered heads require policy head widths of at least 4")
-        else:
-            compact_heads = saved_args.compact_heads
-            log_std_min = saved_args.std_min
-            log_std_max = saved_args.std_max
-            log_std_init = saved_args.log_std_init
-            actor_hidden_dim = saved_args.actor_hidden_dim
-            critic_hidden_dim = saved_args.critic_hidden_dim
-
-        gamma = fastdsac_config["gamma"] if saved_args is None else saved_args.gamma
-        num_steps = fastdsac_config["num_steps"] if saved_args is None else saved_args.num_steps
-        policy_noise = fastdsac_config["policy_noise"] if saved_args is None else saved_args.policy_noise
-        v_min = fastdsac_config["v_min"] if saved_args is None else saved_args.v_min
-        v_max = fastdsac_config["v_max"] if saved_args is None else saved_args.v_max
-        fastdsac_config.update(
-            gamma=gamma, num_steps=num_steps, log_std_min=log_std_min, log_std_max=log_std_max,
-            log_std_init=log_std_init, policy_noise=policy_noise, v_min=v_min, v_max=v_max,
-        )
-        buffer_size = fastdsac_config["buffer_size"]
-        if buffer_size is None:
-            buffer_size = defaults.buffer_size
-        rate_args = defaults if saved_args is None else saved_args
-        actor_rate_override = fastdsac_config["actor_learning_rate"]
-        if saved_args is None and actor_rate_override is not None:
-            rate_args = replace(
-                defaults,
-                actor_learning_rate=actor_rate_override,
-                actor_learning_rate_end=actor_rate_override,
-                alpha_learning_rate_end=defaults.actor_learning_rate_end,
-            )
-        fastdsac_config["actor_learning_rate"] = rate_args.actor_learning_rate
+        learner_settings = resolve_fastdsac_settings(fastdsac_config, defaults) if saved_args is None else {}
         learner_args = replace(
-            defaults,
-            buffer_size=buffer_size,
-            actor_learning_rate=rate_args.actor_learning_rate,
-            actor_learning_rate_end=rate_args.actor_learning_rate_end,
-            alpha_learning_rate_end=rate_args.alpha_learning_rate_end,
+            defaults if saved_args is None else saved_args,
+            **learner_settings,
             num_envs=vecenv.num_agents,
             total_rounds=total_rounds,
-            learning_starts=defaults.learning_starts if saved_args is None else saved_args.learning_starts,
-            num_steps=num_steps,
-            compact_heads=compact_heads,
-            gamma=gamma,
-            std_min=log_std_min,
-            std_max=log_std_max,
-            log_std_init=log_std_init,
-            policy_noise=policy_noise,
-            v_min=v_min,
-            v_max=v_max,
-            actor_hidden_dim=actor_hidden_dim,
-            critic_hidden_dim=critic_hidden_dim,
             seed=seed,
             cuda=use_cuda,
             amp=train_config["precision"] == "bfloat16",
@@ -1926,6 +1993,8 @@ def train_fastdsac(args, logger=None):
             use_grad_norm_clipping=True,
             max_grad_norm=train_config["max_grad_norm"],
         )
+        num_steps, gamma = learner_args.num_steps, learner_args.gamma
+        fastdsac_config["batch_size"] = learner_args.batch_size
 
         if num_steps > learner_args.buffer_size:
             raise opengigaflow.APIUsageError("fastdsac.num_steps must not exceed the replay buffer size")
@@ -1963,7 +2032,8 @@ def train_fastdsac(args, logger=None):
             replay = FastDSACReplay(*replay_args, **replay_options)
         start_round = 0
         best_score = -float("inf")
-        stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={})
+        stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={},
+                     update_credit=0.0, actor_updates=0, alpha_updates=0, target_updates=0)
         if state is not None:
             start_round, stats = restore_fastdsac_checkpoint(state, learner, replay, args)
             best_score = state.get("best_score", best_score)
@@ -1988,7 +2058,26 @@ def train_fastdsac(args, logger=None):
         _save_experiment_config(args, run_dir)
         logger = make_training_logger(args, logger)
         logger = logger if logger is not None else NoLogger(args)
-        logger.log_config({"resolved_fastdsac_args": asdict(learner_args)})
+        resolved = asdict(learner_args)
+        resolved.update(
+            per=per,
+            per_beta_anneal_steps=fastdsac_config["per_beta_anneal_steps"] or target_agent_steps,
+            train_normalize_rewards=train_config["normalize_rewards"],
+            head_width_source=width_source,
+            network=drive_torch.describe_fastdsac_network(learner),
+        )
+        for opt in ("actor", "critic", "alpha"):
+            for name, fallback in (("weight_decay", learner_args.weight_decay), ("max_grad_norm", learner_args.max_grad_norm)):
+                key = f"{opt}_{name}"
+                if resolved[key] is None:
+                    resolved[key] = fallback
+        if resolved["alpha_lr"] is None:
+            resolved["alpha_lr"] = learner_args.critic_learning_rate
+        if resolved["alpha_learning_rate_end"] is None:
+            resolved["alpha_learning_rate_end"] = learner_args.actor_learning_rate_end
+        resolved["target_entropy"] = learner.target_entropy
+        print("Resolved FastDSAC config:", json.dumps(resolved, sort_keys=True))
+        logger.log_config({"resolved_fastdsac_args": resolved})
         monitor = FastDSACMonitor(args, collector, learner, logger)
         monitor.epoch = start_round
         monitor.global_step = monitor.last_log_step = stats["agent_steps"]
@@ -2683,7 +2772,7 @@ def load_policy(args, vecenv):
     if isinstance(checkpoint, dict) and "fastdsac_args" in checkpoint:
         from opengigaflow.fast_dsac import BaseArgs
 
-        learner_args = BaseArgs.from_checkpoint(checkpoint["fastdsac_args"])
+        learner_args = BaseArgs.from_checkpoint(checkpoint["fastdsac_args"], model=checkpoint)
         actor = drive_torch.build_fastdsac_actor(vecenv.driver_env, args["policy"], learner_args, device)
         return opengigaflow.pytorch.load_policy_weights(actor, checkpoint["actor"])
 
@@ -2719,6 +2808,8 @@ def known_cli_overrides(env_name):
         setting_path, assignment, _ = arg.partition("=")
         is_plain_setting = bool(assignment) and all(name.isidentifier() for name in setting_path.split("."))
         if is_plain_setting and not config_has_setting(settings, setting_path):
+            if setting_path.startswith("fastdsac."):
+                raise opengigaflow.APIUsageError(f"Unknown FastDSAC setting: {setting_path}")
             print(
                 f"WARNING: ignoring override '{arg}': the {env_name} config has no setting '{setting_path}' "
                 "(removed or misspelled)",
