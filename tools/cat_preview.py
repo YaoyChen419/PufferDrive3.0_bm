@@ -102,9 +102,9 @@ def export_media(scenario, frames, adversary_id, bounds, destination, title):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cat-root", type=Path, default=Path.cwd())
-    parser.add_argument("--preview-data", type=Path, default=Path("raw_scenes_500"))
-    parser.add_argument("--preview-output", type=Path, required=True)
+    parser.add_argument("--cat-root", type=str, default=str(Path.cwd()))
+    parser.add_argument("--preview-data", type=str, default="raw_scenes_500")
+    parser.add_argument("--preview-output", type=str, required=True)
     parser.add_argument("--preview-start", type=int, default=0)
     parser.add_argument("--preview-count", type=int, default=3)
     parser.add_argument("--dataset-count", type=int, default=500)
@@ -112,7 +112,7 @@ def main():
     parser.add_argument("--OV_traj_num", type=int, default=32)
     parser.add_argument("--AV_traj_num", type=int, default=1)
     preliminary, _ = parser.parse_known_args()
-    root = preliminary.cat_root.resolve()
+    root = Path(preliminary.cat_root).resolve()
     if Path.cwd().resolve() != root:
         parser.error("Run with the CAT repository as the working directory")
     if preliminary.preview_count < 1 or preliminary.preview_start < 0:
@@ -121,9 +121,9 @@ def main():
         parser.error("Preview range exceeds dataset-count")
     if preliminary.preview_max_steps < 1:
         parser.error("preview-max-steps must be positive")
-    if preliminary.preview_output.exists():
+    if Path(preliminary.preview_output).exists():
         parser.error("Choose a new output directory")
-    for path in [root / "advgen/pretrained/densetnt.bin", preliminary.preview_data]:
+    for path in [root / "advgen/pretrained/densetnt.bin", Path(preliminary.preview_data)]:
         if not path.exists():
             parser.error(f"Missing asset: {path}")
     sys.path.insert(0, str(root))
@@ -136,6 +136,8 @@ def main():
 
     generator = AdvGenerator(parser)
     args = parser.parse_args()
+    args.preview_data = Path(args.preview_data)
+    args.preview_output = Path(args.preview_output)
     args.preview_output.mkdir(parents=True)
     env = WaymoEnv(dict(agent_policy=ReplayEgoCarPolicy, reactive_traffic=False,
                        use_render=False, data_directory=str(args.preview_data.resolve()),
