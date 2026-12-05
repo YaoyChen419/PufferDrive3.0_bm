@@ -1,0 +1,261 @@
+"""Select a CAT opponent by native BIN index and export candidate task BINs.
+
+Requires a trusted, same-source MetaDrive scene pickle for the predictor input.
+The native map is never reconstructed from the MetaDrive geometry.
+"""
+import argparse
+from collections import Counter
+import copy
+import hashlib
+import json
+from pathlib import Path
+import pickle
+import shutil
+import sys
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from data_utils.mirror_map_bin import read_bin, write_bin
+
+FRAME_COUNT = 91
+HISTORY_COUNT = 11
+DT_SECONDS = 0.1
+MATCH_TOLERANCE_METERS = 0.05
+
+
+def file_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_native(path):
+    data = read_bin(path)
+    if "waymo_identity" not in data or data["log_length"] != FRAME_COUNT:
+        raise ValueError("Require a 91-frame native Waymo BIN with identity section")
+    if not np.isclose(data["log_dt"], DT_SECONDS, atol=1e-6, rtol=0):
+        raise ValueError("Expected 0.1 second timebase")
+    return data
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, allow_nan=False))
+
+
+def inspect_map(args):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Polygon
+
+    data = load_native(args.bin)
+    args.output.mkdir(parents=True, exist_ok=False)
+    fig, axis = plt.subplots(figsize=(14, 14))
+    for road in data["roads"]:
+        lane = 0 <= road["type"] <= 9
+        axis.plot(road["x"], road["y"], color="#bbbbbb" if lane else "#555555",
+                  linewidth=.5 if lane else .8)
+    rows = []
+    for agent, (source_index, track_id) in zip(data["agents"], data["waymo_identity"]["tracks"]):
+        columns = agent["cols"]
+        valid = np.flatnonzero(columns["valid"])
+        rows.append(dict(bin_index=agent["id"], source_track_index=source_index,
+                         track_id=track_id, type=agent["type"], valid_frames=len(valid),
+                         replay_only=bool(agent["mark_as_expert"])))
+        if not len(valid) or agent["type"] != 1:
+            continue
+        frame = int(valid[0])
+        x, y, heading = (columns[key][frame] for key in ("x", "y", "h"))
+        length, width = (columns[key][frame] for key in ("len", "wid"))
+        corners = np.array([[length,width],[length,-width],[-length,-width],[-length,width]])/2
+        rotation = np.array([[np.cos(heading),-np.sin(heading)],[np.sin(heading),np.cos(heading)]])
+        color = "#169b52" if agent["id"] == data["waymo_identity"]["sdc_agent_index"] else "#2563eb"
+        axis.add_patch(Polygon(corners @ rotation.T + [x,y], color=color, alpha=.7))
+        axis.annotate(str(agent["id"]), (x,y), xytext=(4,5), textcoords="offset points", fontsize=9,
+                      bbox=dict(facecolor="white", alpha=.8, edgecolor="none"))
+    axis.set_aspect("equal")
+    axis.set_title("BIN vehicle indices; green = original SDC; first valid positions")
+    fig.tight_layout()
+    fig.savefig(args.output / "vehicle_ids.png", dpi=180)
+    plt.close(fig)
+    write_json(args.output / "vehicle_ids.json", rows)
+    print("Original ego BIN index:", data["waymo_identity"]["sdc_agent_index"])
+
+
+def match_scene(data, scene, origin):
+    scenario_id = data["scenario_id"].rstrip(b"\0").decode()
+    if scene["metadata"]["scenario_id"] != scenario_id:
+        raise ValueError("BIN and MetaDrive scene have different scenario IDs")
+    if scene["metadata"]["track_length"] != FRAME_COUNT:
+        raise ValueError("MetaDrive scene has wrong frame count")
+    for agent, (_, track_id) in zip(data["agents"], data["waymo_identity"]["tracks"]):
+        track = scene["tracks"].get(str(track_id))
+        if track is None:
+            raise ValueError(f"Missing source track {track_id}")
+        valid = np.asarray(agent["cols"]["valid"], dtype=bool)
+        source_valid = np.asarray(track["state"]["valid"], dtype=bool).reshape(-1)
+        if not np.array_equal(valid, source_valid):
+            raise ValueError(f"Track validity mismatch: {track_id}")
+        native_xy = np.column_stack([agent["cols"]["x"], agent["cols"]["y"]])
+        source_xy = np.asarray(track["state"]["position"])[:, :2] - origin[:2]
+        if not np.allclose(native_xy[valid], source_xy[valid], atol=MATCH_TOLERANCE_METERS, rtol=0):
+            raise ValueError(f"Coordinates do not match source scene: track {track_id}")
+
+
+def prepare(args):
+    data = load_native(args.bin)
+    compatibility_path = args.compatibility or args.bin.parent / "vehicle_compatibility.json"
+    compatibility = json.loads(compatibility_path.read_text())
+    origin = np.asarray(compatibility["vehicle_origin_xyz"], dtype=float)
+    scenario_id = data["scenario_id"].rstrip(b"\0").decode()
+    if compatibility["scenario_id"] != scenario_id or origin.shape != (3,) or not np.isfinite(origin).all():
+        raise ValueError("Invalid or mismatched converter coordinate metadata")
+    ego = data["waymo_identity"]["sdc_agent_index"]
+    opponent = args.opponent
+    if opponent == ego or not 0 <= opponent < len(data["agents"]):
+        raise ValueError("Opponent must be a distinct valid BIN agent index")
+    for index in (ego, opponent):
+        agent = data["agents"][index]
+        if agent["type"] != 1 or not all(agent["cols"]["valid"]):
+            raise ValueError("Ego and opponent must both be vehicles valid throughout 91 frames")
+    if data["agents"][ego]["mark_as_expert"]:
+        raise ValueError("Original ego is replay-only; choose another source scene for training")
+    with args.md_scene.open("rb") as handle:
+        scene = pickle.load(handle)
+    match_scene(data, scene, origin)
+    ego_id, opponent_id = (str(data["waymo_identity"]["tracks"][index][1]) for index in (ego, opponent))
+    if any(scene["tracks"][key]["type"] != "VEHICLE" for key in (ego_id, opponent_id)):
+        raise ValueError("MetaDrive role type mismatch")
+    scene = copy.deepcopy(scene)
+    scene["metadata"]["sdc_id"] = ego_id
+    scene["metadata"]["objects_of_interest"] = [ego_id, opponent_id]
+    args.output.mkdir(parents=True, exist_ok=False)
+    scene_directory = args.output / "scenes"
+    scene_directory.mkdir()
+    with (scene_directory / "0.pkl").open("wb") as handle:
+        pickle.dump(scene, handle)
+    shutil.copyfile(args.bin, args.output / "base.bin")
+    write_json(args.output / "task.json", dict(
+        scenario_id=scenario_id, ego_bin_index=ego, opponent_bin_index=opponent,
+        ego_track_id=ego_id, opponent_track_id=opponent_id,
+        origin_xyz=origin.tolist(), base_sha256=file_hash(args.bin),
+        predictor_map_source="same-source MetaDrive scene; not native BIN geometry",
+        training_map_source="base.bin; latest conversion supplied by user",
+        source_md_scene=str(args.md_scene.resolve())))
+    print("Prepared one scene:", args.output.resolve())
+
+
+def boxes_overlap(first, second):
+    axes = np.array([[np.cos(first[2]),np.sin(first[2])],[-np.sin(first[2]),np.cos(first[2])],
+                     [np.cos(second[2]),np.sin(second[2])],[-np.sin(second[2]),np.cos(second[2])]])
+    delta = np.asarray(second[:2])-first[:2]
+    def radii(state):
+        forward = np.array([np.cos(state[2]),np.sin(state[2])])
+        left = np.array([-np.sin(state[2]),np.cos(state[2])])
+        return np.abs(axes @ forward)*state[3]/2 + np.abs(axes @ left)*state[4]/2
+    return bool(np.all(np.abs(axes @ delta) < radii(first)+radii(second)))
+
+
+def risk_metrics(data, ego_index, opponent_index):
+    opponent = data["agents"][opponent_index]["cols"]
+    ego = data["agents"][ego_index]["cols"]
+    xy = np.column_stack([opponent["x"],opponent["y"]])
+    ego_xy = np.column_stack([ego["x"],ego["y"]])
+    velocity = np.column_stack([opponent["vx"],opponent["vy"]])
+    collision_counts = Counter()
+    for agent in data["agents"]:
+        if agent["id"] == opponent_index:
+            continue
+        columns = agent["cols"]
+        for frame in range(HISTORY_COUNT, FRAME_COUNT):
+            if not columns["valid"][frame] or not opponent["valid"][frame]:
+                continue
+            first = [opponent[key][frame] for key in ("x","y","h","len","wid")]
+            second = [columns[key][frame] for key in ("x","y","h","len","wid")]
+            if boxes_overlap(first, second):
+                collision_counts[str(agent["id"])] += 1
+    background = sum(count for index,count in collision_counts.items() if int(index) != ego_index)
+    return dict(min_ego_center_distance_m=float(np.linalg.norm(xy-ego_xy,axis=1)[HISTORY_COUNT:].min()),
+                max_speed_mps=float(np.linalg.norm(velocity,axis=1).max()),
+                max_acceleration_mps2=float(np.linalg.norm(np.diff(velocity,axis=0)/DT_SECONDS,axis=1).max()),
+                opponent_overlap_frames_by_agent=dict(collision_counts),
+                ego_overlap_frames=collision_counts[str(ego_index)],
+                background_overlap_agent_frames=background)
+
+
+def export_candidate(args):
+    task = json.loads((args.task / "task.json").read_text())
+    base = args.task / "base.bin"
+    if file_hash(base) != task["base_sha256"]:
+        raise ValueError("Base BIN changed after role selection")
+    data = load_native(base)
+    preview_report = json.loads((args.preview / "report.json").read_text())
+    if preview_report["opponent_id"] != task["opponent_track_id"]:
+        raise ValueError("Generated opponent ID differs from selected BIN identity")
+    trajectory = np.load(args.preview / "opponent_trajectory.npy", allow_pickle=False)
+    if trajectory.shape != (FRAME_COUNT,5) or not np.isfinite(trajectory).all():
+        raise ValueError("Expected 91x5 finite world-coordinate CAT trajectory")
+    opponent_index, ego_index = task["opponent_bin_index"], task["ego_bin_index"]
+    opponent = data["agents"][opponent_index]
+    origin = np.asarray(task["origin_xyz"])
+    old_xy = np.column_stack([opponent["cols"]["x"],opponent["cols"]["y"]])
+    local_xy = trajectory[:,:2] - origin[:2]
+    if not np.allclose(local_xy[:HISTORY_COUNT],old_xy[:HISTORY_COUNT],
+                       atol=MATCH_TOLERANCE_METERS, rtol=0):
+        raise ValueError("CAT history differs from selected BIN; wrong scene or frame")
+    baseline_metrics = risk_metrics(data, ego_index, opponent_index)
+    original_sections = {key:copy.deepcopy(data[key]) for key in
+                         ("roads","traffic","objects","lane_graph","waymo_identity")}
+    for key, values in (("x",local_xy[:,0]),("y",local_xy[:,1]),
+                        ("vx",trajectory[:,2]),("vy",trajectory[:,3]),("h",trajectory[:,4])):
+        original = list(opponent["cols"][key])
+        original[HISTORY_COUNT:] = values[HISTORY_COUNT:].tolist()
+        opponent["cols"][key] = original
+    opponent["goal"] = (local_xy[-1,0],local_xy[-1,1],opponent["cols"]["z"][-1])
+    opponent["route"] = []
+    opponent["route_gt_len"] = 0
+    opponent["mark_as_expert"] = 1
+    data["objects_of_interest"] = [ego_index, opponent_index]
+    candidate_metrics = risk_metrics(data, ego_index, opponent_index)
+    args.output.mkdir(parents=True, exist_ok=False)
+    destination = args.output / "map.bin"
+    write_bin(data, destination)
+    actual = read_bin(destination)
+    if any(actual[key] != value for key,value in original_sections.items()):
+        raise RuntimeError("Map geometry, signals, objects or identity changed during task export")
+    write_json(args.output / "task_report.json", dict(
+        **task, base_metrics=baseline_metrics, candidate_metrics=candidate_metrics,
+        candidate_sha256=file_hash(destination), training_ready=False,
+        required_runtime="Opponent must use expert replay; ego must use learned policy.",
+        limitations=["Candidate only; native runtime role assignment not validated.",
+                     "Avoidability, offroad, rule compliance and realism not validated.",
+                     "Risk measured against logged ego/background, not closed-loop ego."]))
+    print("Candidate BIN saved; requires validation before training:", destination.resolve())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    inspect = commands.add_parser("inspect")
+    inspect.add_argument("--bin", type=Path, required=True)
+    inspect.add_argument("--output", type=Path, required=True)
+    select = commands.add_parser("prepare")
+    select.add_argument("--bin", type=Path, required=True)
+    select.add_argument("--compatibility", type=Path)
+    select.add_argument("--md-scene", type=Path, required=True)
+    select.add_argument("--opponent", type=int, required=True)
+    select.add_argument("--output", type=Path, required=True)
+    export = commands.add_parser("export")
+    export.add_argument("--task", type=Path, required=True)
+    export.add_argument("--preview", type=Path, required=True)
+    export.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "inspect":
+        inspect_map(args)
+    elif args.command == "prepare":
+        prepare(args)
+    else:
+        export_candidate(args)
+
+
+if __name__ == "__main__":
+    main()
