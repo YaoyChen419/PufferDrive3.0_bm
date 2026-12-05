@@ -1,4 +1,6 @@
 # @package _global_
+waymo_map_limit: 5
+waymo_synthetic_fraction: 0.0
 env:
   simulation_mode: replay
   control_mode: multi_policy_train
