@@ -220,7 +220,7 @@ class DriveEnvConfig:
     init_step: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT)
     policy_selection_start_frame: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=0)
     policy_selection_end_frame: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=10)
-    policy_min_path_distance_m: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=15.0)
+    policy_min_goal_distance_m: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=15.0)
     init_step_min_horizon: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
     stagger_first_episode: bool = MISSING
     control_mode: ControlMode = MISSING
