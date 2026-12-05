@@ -21,6 +21,8 @@ from data_utils.mirror_map_bin import read_bin, write_bin
 FRAME_COUNT = 91
 HISTORY_COUNT = 11
 DT_SECONDS = 0.1
+# Same float32 acceptance rule as womd_to_opengigaflow3_map; avoid its heavy geometry imports.
+NATIVE_DT_TOLERANCE_SECONDS = 0.0001
 MATCH_TOLERANCE_METERS = 0.05
 
 
@@ -32,8 +34,11 @@ def load_native(path):
     data = read_bin(path)
     if "waymo_identity" not in data or data["log_length"] != FRAME_COUNT:
         raise ValueError("Require a 91-frame native Waymo BIN with identity section")
-    if not np.isclose(data["log_dt"], DT_SECONDS, atol=1e-6, rtol=0):
-        raise ValueError("Expected 0.1 second timebase")
+    dt_seconds = data["log_dt"]
+    offset_seconds = abs(np.float32(dt_seconds) - np.float32(DT_SECONDS))
+    if not np.isfinite(dt_seconds) or offset_seconds > np.float32(NATIVE_DT_TOLERANCE_SECONDS):
+        raise ValueError(f"BIN log_dt={dt_seconds!r} s; expected {DT_SECONDS} "
+                         f"+/- {NATIVE_DT_TOLERANCE_SECONDS} s (converter tolerance)")
     return data
 
 
@@ -138,6 +143,7 @@ def prepare(args):
         scenario_id=scenario_id, ego_bin_index=ego, opponent_bin_index=opponent,
         ego_track_id=ego_id, opponent_track_id=opponent_id,
         origin_xyz=origin.tolist(), base_sha256=file_hash(args.bin),
+        log_dt_seconds=float(data["log_dt"]),
         predictor_map_source="same-source MetaDrive scene; not native BIN geometry",
         training_map_source="base.bin; latest conversion supplied by user",
         source_md_scene=str(args.md_scene.resolve())))
@@ -176,7 +182,7 @@ def risk_metrics(data, ego_index, opponent_index):
     background = sum(count for index,count in collision_counts.items() if int(index) != ego_index)
     return dict(min_ego_center_distance_m=float(np.linalg.norm(xy-ego_xy,axis=1)[HISTORY_COUNT:].min()),
                 max_speed_mps=float(np.linalg.norm(velocity,axis=1).max()),
-                max_acceleration_mps2=float(np.linalg.norm(np.diff(velocity,axis=0)/DT_SECONDS,axis=1).max()),
+                max_acceleration_mps2=float(np.linalg.norm(np.diff(velocity,axis=0)/data["log_dt"],axis=1).max()),
                 opponent_overlap_frames_by_agent=dict(collision_counts),
                 ego_overlap_frames=collision_counts[str(ego_index)],
                 background_overlap_agent_frames=background)
