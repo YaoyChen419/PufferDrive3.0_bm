@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 import math
-import struct
 
 from waymo.canonical_schema.models import (
     AreaFeature, Boundary, BoundaryIssue, BoundarySegment, CanonicalMap, CanonicalScenario,
@@ -10,39 +9,12 @@ from waymo.canonical_schema.models import (
     PredictionTarget, ScenarioMapOverlay, SourceRecord, Track, TrackState, TrafficControl,
 )
 
+from .source import read_scenario
+
 SCHEMA_VERSION = "1.0.0"
 MPH_TO_MPS = 0.44704
 SPAWNABLE_LANE_TYPES = (1, 2)
 COORDINATE_FIELDS = ("x", "y", "z")
-
-
-def read_scenario(path, record_index):
-    try:
-        from waymo_open_dataset.protos.scenario_pb2 import Scenario
-    except ImportError as exc:
-        raise RuntimeError("Use the official WOMD Scenario bindings described in 06_converter_implementation.md") from exc
-    if path.suffix == ".pb":
-        if record_index != 0:
-            raise ValueError("A serialized Scenario .pb has only record 0")
-        payload = path.read_bytes()
-    else:
-        with path.open("rb") as stream:
-            size = path.stat().st_size
-            for index in range(record_index + 1):
-                header = stream.read(12)
-                if len(header) != 12:
-                    raise ValueError(f"TFRecord record {index} has no complete header")
-                length = struct.unpack_from("<Q", header)[0]
-                if length == 0 or length + 4 > size - stream.tell():
-                    raise ValueError(f"TFRecord record {index} has an invalid payload length")
-                if index == record_index:
-                    payload = stream.read(length)
-                else:
-                    stream.seek(length + 4, 1)
-    scenario = Scenario.FromString(payload)
-    if not scenario.scenario_id or not scenario.map_features:
-        raise ValueError("Expected a WOMD Scenario with an ID and map features")
-    return scenario
 
 
 def present(message, name):

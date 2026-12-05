@@ -18,8 +18,9 @@ from data_utils.mirror_map_bin import read_bin
 from tools.waymo_converter.validator import validate_bin
 
 SPLITS = ("train", "validation", "test")
+CONVERSION_SPLITS = ("train", "validation")
 MANIFEST_SCHEMA = "opengigaflow.waymo.native.v1"
-CONVERTER_VERSION = "structured-bin-v2/batch-v2"
+CONVERTER_VERSION = "structured-bin-v3/batch-v3"
 NATIVE_DT_TOLERANCE = .0001
 
 
@@ -51,10 +52,10 @@ def path_entries(values, root):
 def sources(args):
     if args.dataset_manifest:
         doc = read_json(args.dataset_manifest)
-        if not isinstance(doc, dict) or any(split not in SPLITS or not isinstance(paths, list)
+        if not isinstance(doc, dict) or any(split not in CONVERSION_SPLITS or not isinstance(paths, list)
                                             or not all(isinstance(path, str) for path in paths)
                                             for split, paths in doc.items()):
-            raise ValueError("Input manifest must map train, validation or test to lists of paths")
+            raise ValueError("Input manifest must map train or validation to lists of paths")
         base = args.dataset_manifest.resolve().parent
     else:
         doc, base = {args.split: args.inputs}, Path.cwd()
@@ -93,6 +94,7 @@ def when_fixed_dt(actual, requested, tolerance):
 def convert_batch(args):
     from data_utils.womd_to_opengigaflow3_map import convert
     from tools.waymo_converter.screening import DEFAULT_SCREENING, screen
+    from tools.waymo_converter.source import parse_scenario, records as tfrecords
 
     input_sources = sources(args)
     screening = DEFAULT_SCREENING | (read_json(args.screening) if args.screening else {})
@@ -109,6 +111,8 @@ def convert_batch(args):
     if registry.exists() and read_json(registry) != json.loads(json.dumps(settings)):
         raise ValueError("Input shards or screening changed; use a new output directory")
     if not registry.exists():
+        if root.exists() and any(root.iterdir()):
+            raise ValueError(f"Conversion output has no input registry; use a new directory: {root}")
         write_json(registry, settings)
     status_root = root / "status"
     seen = {}
@@ -117,17 +121,10 @@ def convert_batch(args):
         if old.get("scenario") and old["status"] not in ("duplicate", "duplicate_across_splits", "file_error"):
             seen.setdefault(old["scenario"], (old["shard"], old["record"], old["split"]))
 
-    sys.path.insert(0, str(args.spiced_root.resolve()))
-    from tools.waymo_task_clustering import enhanced_bin, pipeline
-    from scenariomax.raw_to_unified.datasets.waymo.extractor import convert_waymo_scenario
-    from scenariomax.unified_to_gpudrive.converter.roadgraph import convert_map_features
-
     file_errors = []
     for shard, (split, path) in enumerate(input_sources):
         try:
-            for index, offset, payload in pipeline.records(path):
-                if args.limit_per_shard is not None and index >= args.limit_per_shard:
-                    break
+            for index, offset, payload in tfrecords(path, limit=args.limit_per_shard):
                 journal = status_root / str(shard) / f"{index}.json"
                 prior = read_json(journal) if journal.is_file() else None
                 if prior and prior["status"] == "converted":
@@ -141,7 +138,7 @@ def convert_batch(args):
                 row = dict(split=split, source=str(path), shard=shard, record=index, offset=offset,
                            converter=CONVERTER_VERSION)
                 try:
-                    proto = pipeline.scenario_pb2.Scenario.FromString(payload)
+                    proto = parse_scenario(payload)
                     scenario = proto.scenario_id
                     if not re.fullmatch(r"[0-9a-fA-F]{1,16}", scenario):
                         raise ValueError("Invalid WOMD scenario ID")
@@ -151,24 +148,27 @@ def convert_batch(args):
                         status = "duplicate" if original[2] == split else "duplicate_across_splits"
                         row.update(status=status, reason=f"Also present at shard {original[0]} record {original[1]} split {original[2]}")
                     else:
-                        info, reason = screen(proto, screening, convert_waymo_scenario, convert_map_features, path.name)
+                        info, reason = screen(proto, screening)
                         row.update(info)
+                        if not reason and not when_fixed_dt(info["source_dt_s"], args.fixed_dt, args.dt_tolerance):
+                            reason = "fixed_dt"
                         if reason:
                             row.update(status="filtered", reason=reason)
                         else:
                             destination = root / "scenes" / split / scenario
                             if not destination.exists():
                                 options = SimpleNamespace(
-                                    proto_revision="99a4cb3ff07e2fe06c2ce73da001f850f628e45a", split=split,
+                                    split=split,
                                     max_connection_gap_m=2.0, geometry_tolerance_m=.02, objects_from=None,
                                 )
-                                convert(path, index, destination, options, (enhanced_bin, pipeline),
-                                        proto=proto, keep_spiced=False)
+                                convert(path, index, destination, options, proto=proto)
                             report = read_json(destination / "conversion_report.json")
                             native = check_bundle(destination / "map.bin")
                             if (report["source_file"] != path.name or report["record_index"] != index
                                     or native["scenario"] != scenario or report["source_split"] != split):
                                 raise ValueError(f"Existing BIN belongs to a different source: {destination}")
+                            row.update({key: report[key] for key in ("agent_records", "bin_sdc_index", "road_records",
+                                        "traffic_records", "filtered_features", "signal_omissions")})
                             row.update(status="converted", bin=str((destination / "map.bin").relative_to(root)),
                                        fixed_dt_eligible=bool(when_fixed_dt(native["dt_s"], args.fixed_dt, args.dt_tolerance)))
                 except Exception as exc:
@@ -179,10 +179,12 @@ def convert_batch(args):
     records = [read_json(path) for path in status_root.glob("*/*.json")]
     records.sort(key=lambda row: (row["shard"], row["record"]))
     counts = dict(Counter(row["status"] for row in records))
+    for status in ("converted", "filtered", "failed"):
+        counts.setdefault(status, 0)
     write_json(root / "conversion_manifest.json",
                dict(settings=settings, records=records, file_errors=file_errors, counts=counts,
-                    fixed_dt_excluded=[r["scenario"] for r in records if r["status"] == "converted"
-                                       and not r["fixed_dt_eligible"]]))
+                    fixed_dt_excluded=[r["scenario"] for r in records if r.get("reason") == "fixed_dt"
+                                       or (r["status"] == "converted" and not r["fixed_dt_eligible"])]))
     print(counts)
     return 1 if file_errors or counts.get("failed") or counts.get("duplicate_across_splits") else 0
 
@@ -200,7 +202,12 @@ def publish(args):
         raise FileExistsError(f"Publication already exists: {destination}")
     config = load_config("opengigaflow", ["+waymo=native_jerk"])["env"]
     fixed_dt = inventory["settings"]["fixed_dt"]
-    manifest = dict(schema=MANIFEST_SCHEMA, converter=CONVERTER_VERSION, dt_s=fixed_dt, splits={}, excluded=[])
+    converter = inventory["settings"].get("converter")
+    if converter not in (CONVERTER_VERSION, "structured-bin-v2/batch-v2"):
+        raise ValueError(f"Unsupported conversion inventory version: {converter}")
+    exclusions = [dict(scenario=row["scenario"], reason="fixed_dt", dt_s=row["source_dt_s"])
+                  for row in inventory["records"] if row["status"] == "filtered" and row.get("reason") == "fixed_dt"]
+    manifest = dict(schema=MANIFEST_SCHEMA, converter=converter, dt_s=fixed_dt, splits={}, excluded=exclusions)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".waymo-", dir=destination.parent) as scratch:
         stage = Path(scratch) / "output"
@@ -337,9 +344,8 @@ def main():
     batch = commands.add_parser("convert")
     batch.add_argument("inputs", nargs="*")
     batch.add_argument("--dataset-manifest", type=Path)
-    batch.add_argument("--split", choices=SPLITS)
+    batch.add_argument("--split", choices=CONVERSION_SPLITS)
     batch.add_argument("--output", type=Path, required=True)
-    batch.add_argument("--spiced-root", type=Path, required=True)
     batch.add_argument("--screening", type=Path)
     batch.add_argument("--fixed-dt", type=float, default=.1)
     batch.add_argument("--dt-tolerance", type=float, default=NATIVE_DT_TOLERANCE)

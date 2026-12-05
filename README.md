@@ -442,25 +442,27 @@ python setup.py build_ext --inplace --force
 
 ### 2．本地转换、校验和打包
 
-`SPICED_ROOT` 使用 `fastdsac-idm` 分支的 `fd77c8859492c9e94141734800ae9bd7d66f5144`。`PY123D_ROOT` 使用 py123d 0.7.0（`2a75cb6`）。先将示例路径换成本机实际路径。
+转换读取仓库随附的官方 Waymo Scenario protobuf 描述符。几何处理使用 py123d 0.7.0（`2a75cb6`）。先将示例路径换成本机实际路径。
 
 ~~~bash
-SPICED_ROOT=/path/to/spiced
 PY123D_ROOT=/path/to/py123d
 WOMD_INPUT=/data/womd/training
-WAYMO_WORK=/data/opengigaflow/waymo-work-v2
+WAYMO_WORK=/data/opengigaflow/waymo-work-v3
 
 uv venv --python 3.11 .venv-convert
 uv pip install --python .venv-convert/bin/python \
     --default-index https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
     -r data_utils/waymo-converter-requirements.txt
+uv pip install --python .venv-convert/bin/python --no-deps "$PY123D_ROOT"
 
-PYTHONPATH="$PWD:$PY123D_ROOT/src" .venv-convert/bin/python -m data_utils.waymo_batch convert \
-    "$WOMD_INPUT" --split train --output "$WAYMO_WORK" --spiced-root "$SPICED_ROOT"
+.venv-convert/bin/python -m data_utils.waymo_batch convert \
+    "$WOMD_INPUT" --split train --output "$WAYMO_WORK"
 python -m data_utils.waymo_batch publish --output "$WAYMO_WORK"
 python -m data_utils.waymo_batch check opengigaflow/resources/waymo
 tar -czf /tmp/waymo-bins.tar.gz -C opengigaflow/resources waymo/train
 ~~~
+
+单场景可用 `.venv-convert/bin/python -m data_utils.womd_to_opengigaflow3_map <TFRecord 或 .pb> --records 0 --output <新目录>`。批量转换的 `--limit-per-shard 5` 可用于只检查每个分片的前 5 条。转换器保留源实测步长，记录其与 0.1 秒的偏差和均匀时间轴最大误差。默认筛除偏离 0.1 秒超过 0.0001 秒，或时间戳相对均匀时间轴最大误差超过 0.001 秒的场景。v3 转换应使用新的工作目录。
 
 同时转换多个划分时，将 `"$WOMD_INPUT" --split train` 换为 `--dataset-manifest /path/to/input.json`，例如 `{"train":["raw/train"],"validation":["raw/validation"]}`。打包时在 `waymo/train` 后追加需要上传的划分目录。转换可用相同输入和工作目录续跑，发布会校验原生起点和跨划分重复。清华镜像返回 403 时可改用 `https://pypi.org/simple`。
 

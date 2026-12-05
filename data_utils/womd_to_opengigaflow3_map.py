@@ -1,4 +1,4 @@
-"""Combine the original SPICED vehicle export with a native 3.0 map and replay BIN."""
+"""Convert Waymo Motion Scenario records into native OpenGigaFlow BIN maps."""
 
 import argparse
 from collections import Counter
@@ -6,39 +6,35 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 
 import numpy as np
+from google.protobuf.message import DecodeError
 
 from data_utils.mirror_map_bin import AGENT_FLOAT_COLUMNS, read_bin, write_bin
 from tools.waymo_converter.bin_adapter import build_bin_projection
+from tools.waymo_converter.actor_flags import replay_only_tracks
 from tools.waymo_converter.parser import build_canonical
+from tools.waymo_converter.screening import (
+    FRAME_COUNT, MAX_TIMING_DRIFT_S, NATIVE_DT_TOLERANCE, NOMINAL_DT_S, road_edge_polylines,
+)
+from tools.waymo_converter.source import PROTO_REVISION, read_scenario
 from tools.waymo_converter.validator import conversion_report, validate_bin
 from waymo.canonical_schema import json_codec
 
-OBJECT_TYPES = {"vehicle": 1, "pedestrian": 2, "cyclist": 3}
+NATIVE_ACTOR_TYPES = {1: 1, 2: 2, 3: 3}
+INVALID_STATE_VALUE = -1e4
 RAW_DIMS = ("length", "width", "height")
-MAX_TIMING_DRIFT_S = 0.001
 
 
 def _json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def _scenario(path, record, pipeline):
-    payload = path.read_bytes() if path.suffix == ".pb" and record == 0 else None
-    if payload is None and path.suffix != ".pb":
-        payload = next((data for i, _, data in pipeline.records(path) if i == record), None)
-    if payload is None:
-        raise ValueError(f"No WOMD record {record} in {path}")
-    return pipeline.scenario_pb2.Scenario.FromString(payload)
-
-
-def _pack_agents(proto, converted, origin, projection):
+def _pack_agents(proto, origin, projection):
     times = np.asarray(proto.timestamps_seconds)
     intervals = np.diff(times)
-    if len(times) < 2 or not np.isfinite(times).all() or np.any(intervals <= 0):
+    if len(times) != FRAME_COUNT or not np.isfinite(times).all() or np.any(intervals <= 0):
         raise ValueError("No positive replay timebase")
     dt = float((times[-1] - times[0]) / (len(times) - 1))
     drift = float(np.max(np.abs(times - times[0] - np.arange(len(times)) * dt)))
@@ -52,31 +48,42 @@ def _pack_agents(proto, converted, origin, projection):
         raise ValueError("WOMD SDC index is missing or invalid")
     order = [sdc, *(i for i in range(len(proto.tracks)) if i != sdc)]
     by_index = {source_idx: target_idx for target_idx, source_idx in enumerate(order)}
-    source_ids = []
+    source_ids = [proto.tracks[index].id for index in order]
+    if len(set(source_ids)) != len(source_ids):
+        raise ValueError("Duplicate source Track ID")
+    for track in proto.tracks:
+        if len(track.states) != count or track.object_type not in NATIVE_ACTOR_TYPES:
+            raise ValueError(f"Track {track.id} has an unsupported type or frame count")
+    replay_tracks = replay_only_tracks(proto, road_edge_polylines(proto))
     expected = []
     for target, index in enumerate(order):
-        obj, track = converted["objects"][index], proto.tracks[index]
-        valid = tuple(map(int, obj["valid"]))
-        if obj["id"] != track.id or len(track.states) != count or valid != tuple(int(x.valid) for x in track.states):
-            raise ValueError(f"SPICED and raw track do not match at index {index}")
-        source_ids.append(track.id)
-        expected.append(dict(track_id=track.id, spiced_index=index, bin_index=target, is_sdc=index == sdc,
-                             spiced_expert=bool(obj["mark_as_expert"]), valid_steps=sum(valid)))
+        track = proto.tracks[index]
+        states = track.states
+        valid = tuple(int(state.valid) for state in states)
+        final_index = max((i for i, state in enumerate(states) if state.valid), default=0)
+        final = states[final_index]
+        # Preserve the native conversion's float32 source coordinates before subtracting the map origin.
+        xyz = np.asarray([(state.center_x, state.center_y, state.center_z) for state in states], dtype=np.float32)
+        mark_as_expert = track.id in replay_tracks
+        expected.append(dict(track_id=track.id, source_track_index=index, bin_index=target, is_sdc=index == sdc,
+                             mark_as_expert=mark_as_expert, valid_steps=sum(valid)))
         cols = {}
-        for axis, offset in zip("xyz", origin):
-            cols[axis] = [float(point[axis]) - offset if active else float(point[axis])
-                          for point, active in zip(obj["position"], valid, strict=True)]
-        cols["h"] = list(obj["heading"])
+        for axis, offset, coordinate in zip("xyz", origin, xyz.T, strict=True):
+            cols[axis] = [float(value) - offset if active else INVALID_STATE_VALUE
+                          for value, active in zip(coordinate, valid, strict=True)]
+        cols["h"] = [(state.heading + math.pi) % math.tau - math.pi if active else INVALID_STATE_VALUE
+                     for state, active in zip(states, valid, strict=True)]
         for axis in "xy":
-            cols["v" + axis] = [point[axis] for point in obj["velocity"]]
-        for column, name in zip(("len", "wid", "hgt"), RAW_DIMS):
-            cols[column] = [getattr(state, name) if state.HasField(name) else obj[name] for state in track.states]
+            cols["v" + axis] = [getattr(state, f"velocity_{axis}") if active else INVALID_STATE_VALUE
+                                for state, active in zip(states, valid, strict=True)]
+        for column, name in zip(("len", "wid", "hgt"), RAW_DIMS, strict=True):
+            cols[column] = [getattr(state if state.HasField(name) else final, name) for state in states]
         cols["valid"] = valid
-        if any(len(cols[key]) != count or not np.isfinite(cols[key]).all() for key in AGENT_FLOAT_COLUMNS):
+        if any(not np.isfinite(cols[key]).all() for key in AGENT_FLOAT_COLUMNS):
             raise ValueError(f"Invalid 3.0 float columns for track {track.id}")
-        goal = tuple(float(obj["goalPosition"][axis]) - offset for axis, offset in zip("xyz", origin))
-        projection["agents"].append(dict(id=target, type=OBJECT_TYPES[obj["type"]], T=count, cols=cols, route=[],
-                                         route_gt_len=0, goal=goal, mark_as_expert=int(obj["mark_as_expert"])))
+        goal = tuple(float(value) - offset for value, offset in zip(xyz[final_index], origin, strict=True))
+        projection["agents"].append(dict(id=target, type=NATIVE_ACTOR_TYPES[track.object_type], T=count, cols=cols,
+                                         route=[], route_gt_len=0, goal=goal, mark_as_expert=int(mark_as_expert)))
     id_to_index = {track: i for i, track in enumerate(source_ids)}
     if any(i not in id_to_index for i in proto.objects_of_interest) or any(
             not item.HasField("track_index") or item.track_index not in by_index for item in proto.tracks_to_predict):
@@ -129,15 +136,14 @@ def _preserve_objects(args, canonical, projection):
     projection["objects"] = source["objects"]
 
 
-def convert(input_path, record, directory, args, spiced, *, proto=None, keep_spiced=True):
+def convert(input_path, record, directory, args, *, proto=None):
     from tools.waymo_converter.structured_geometry import apply_signals, apply_widths
 
-    enhanced, pipeline = spiced
     if directory.exists():
         raise FileExistsError(directory)
     if proto is None:
-        proto = _scenario(input_path, record, pipeline)
-    canonical, scenario, unsupported = build_canonical(proto, input_path, record, args.proto_revision, None, args.split)
+        proto = read_scenario(input_path, record)
+    canonical, scenario, unsupported = build_canonical(proto, input_path, record, PROTO_REVISION, None, args.split)
     projection, index, notes = build_bin_projection(canonical, f"{canonical.metadata.map_id}:drive-structured-v1",
                                                    args.max_connection_gap_m, args.geometry_tolerance_m,
                                                    allow_one_sided=True)
@@ -146,15 +152,7 @@ def convert(input_path, record, directory, args, spiced, *, proto=None, keep_spi
     with TemporaryDirectory(prefix=".structured-", dir=directory.parent) as work:
         stage = Path(work) / "output"
         stage.mkdir()
-        spiced_path = stage / "spiced" / "map_000.bin"
-        converted = enhanced.write(proto, input_path.name, spiced_path)
-        raw, _ = enhanced.read(spiced_path)
-        if raw != proto:
-            raise ValueError("SPICED output changed the original Scenario")
-        if not keep_spiced:
-            spiced_path.unlink()
-            spiced_path.parent.rmdir()
-        ids, actors, drift = _pack_agents(proto, converted, canonical.metadata.frame.source_origin, projection)
+        ids, actors, drift = _pack_agents(proto, canonical.metadata.frame.source_origin, projection)
         _preserve_objects(args, canonical, projection)
         boundaries, widths = apply_widths(canonical, projection["roads"], index)
         signals, skipped = apply_signals(canonical, scenario, projection, index, boundaries)
@@ -173,10 +171,14 @@ def convert(input_path, record, directory, args, spiced, *, proto=None, keep_spi
             scenario_id=proto.scenario_id, original_sdc_index=proto.sdc_track_index, bin_sdc_index=projection["waymo_identity"]["sdc_agent_index"],
             n_frames=projection["log_length"], log_dt_s=projection["log_dt"],
             vehicle_origin_xyz=canonical.metadata.frame.source_origin, vehicles=actors,
-            max_log_timing_drift_s=drift, original_scenario_roundtrip=True, native_tracks_roundtrip=True))
+            max_log_timing_drift_s=drift, native_tracks_roundtrip=True))
         report = conversion_report(canonical, projection, index, notes, binary.stat().st_size)
         report.update(scenario_id=proto.scenario_id, agent_records=len(ids), object_records=len(actual["objects"]),
                       log_frames=projection["log_length"], log_dt_s=projection["log_dt"],
+                      source_dt_s=projection["log_dt"], source_dt_offset_s=projection["log_dt"] - NOMINAL_DT_S,
+                      uniform_timebase_max_drift_s=drift, sdc_track_id=ids[projection["waymo_identity"]["sdc_agent_index"]],
+                      source_sdc_index=proto.sdc_track_index, bin_sdc_index=projection["waymo_identity"]["sdc_agent_index"],
+                      road_records=len(actual["roads"]), traffic_records=len(actual["traffic"]),
                       source_file=input_path.name, record_index=record, source_split=args.split,
                       endpoint_gap_threshold_m=args.max_connection_gap_m,
                       geometry_simplify_tolerance_m=args.geometry_tolerance_m,
@@ -195,9 +197,7 @@ def main():
     cli.add_argument("input", type=Path, nargs="+", help="Uncompressed TFRecord or a serialized Scenario .pb")
     cli.add_argument("--records", nargs="+", type=int, default=[0])
     cli.add_argument("--output", type=Path, required=True, help="New directory for one record or root for selected batch")
-    cli.add_argument("--spiced-root", type=Path, required=True)
-    cli.add_argument("--split", default="training")
-    cli.add_argument("--proto-revision", default="99a4cb3ff07e2fe06c2ce73da001f850f628e45a")
+    cli.add_argument("--split", choices=("training", "train", "validation"), default="training")
     cli.add_argument("--geometry-tolerance-m", type=float, default=0.02)
     cli.add_argument("--max-connection-gap-m", type=float, default=2.0)
     cli.add_argument("--objects-from", type=Path)
@@ -210,17 +210,18 @@ def main():
     single = len(args.input) == len(args.records) == 1
     if bool(args.objects_from) != bool(args.objects_frame) or (args.objects_from and not single):
         cli.error("Use --objects-from and --objects-frame together on one record")
-    if not (args.spiced_root / "tools/waymo_task_clustering/enhanced_bin.py").is_file():
-        cli.error("--spiced-root must contain the original WOMD converter")
-    sys.path.insert(0, str(args.spiced_root.resolve()))
-    from tools.waymo_task_clustering import enhanced_bin, pipeline
-
     for serial, path in enumerate(args.input):
         for record in args.records:
             directory = args.output if single else args.output / f"{serial:03d}-{record:06d}"
             try:
-                report = convert(path, record, directory, args, (enhanced_bin, pipeline))
-            except (OSError, ValueError, RuntimeError) as exc:
+                proto = read_scenario(path, record)
+                times = np.asarray(proto.timestamps_seconds)
+                if len(times) == FRAME_COUNT:
+                    dt = (times[-1] - times[0]) / (FRAME_COUNT - 1)
+                    if abs(np.float32(dt) - np.float32(NOMINAL_DT_S)) > np.float32(NATIVE_DT_TOLERANCE):
+                        raise ValueError(f"Source dt {dt:.9g} is outside the native 0.1 s tolerance")
+                report = convert(path, record, directory, args, proto=proto)
+            except (OSError, ValueError, RuntimeError, DecodeError) as exc:
                 cli.exit(1, f"{path.name} record {record}: {exc}\n")
             print(f"{directory}: {report['scenario_id']} | {report['agent_records']} agents | "
                   f"{report['exported_lanes']} lanes | {report['exported_traffic_controls']} traffic controls")
