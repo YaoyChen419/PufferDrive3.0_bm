@@ -34,7 +34,12 @@ def rollout(path, controller, seed):
             raise RuntimeError("Expected exactly one scene")
         capture = env._replay_captures[0]
         actions = np.zeros_like(env.actions)
+        controller_frames = []
         for _ in range(90):
+            agents = env.get_state()[0]["agents"]
+            if any("controller" not in agent for agent in agents):
+                raise RuntimeError("Native controller diagnostics missing; rebuild C extension from latest branch.")
+            controller_frames.append([agent["controller"] for agent in agents])
             env.step(actions)
         if len(capture["frames"]["agent_f32"]) != 90:
             raise RuntimeError("Incomplete native rollout")
@@ -43,8 +48,15 @@ def rollout(path, controller, seed):
         visible = ints[..., 2].astype(bool)
         vehicles = visible & (ints[..., 1] == 1)
         expected = binding.CONTROLLER_IDM if controller == "idm" else binding.CONTROLLER_PDM
-        if not vehicles.any() or np.any(ints[..., 6][vehicles] != expected):
-            raise RuntimeError("A visible vehicle did not use the requested rule controller. Rebuild C extension.")
+        actual = np.asarray(controller_frames, dtype=np.int32)
+        if actual.shape != visible.shape:
+            raise RuntimeError(f"Controller/frame shape mismatch: {actual.shape} vs {visible.shape}")
+        wrong = vehicles & (actual != expected)
+        if not vehicles.any() or wrong.any():
+            found, counts = np.unique(actual[vehicles], return_counts=True)
+            first = np.argwhere(wrong)[:10].tolist()
+            raise RuntimeError(f"Expected controller {expected}; actual counts {dict(zip(found.tolist(), counts.tolist()))}; first mismatches (frame, agent index): {first}")
+        frames["controller_i32"] = actual
         print("Verified controller for all visible vehicle frames:", controller)
         return data, capture["scenario"], frames
     finally:
