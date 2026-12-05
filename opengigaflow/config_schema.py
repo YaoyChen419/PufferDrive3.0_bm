@@ -258,6 +258,7 @@ class DriveEnvConfig:
     reward_timestep: float = _constrained_field(FINITE_NUMBER_CONSTRAINT)
     reward_overspeed: float = _constrained_field(FINITE_NUMBER_CONSTRAINT)
     map_dir: str = MISSING
+    map_files_override: list[str] | None = None
     num_maps: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
     allow_map_subset: bool = MISSING
     obs_slots_lane_n: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT)
@@ -535,6 +536,8 @@ class OpenGigaFlowConfig:
 
     waymo_manifest: str | None = None
     waymo_split: str = "train"
+    waymo_map_limit: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    waymo_synthetic_fraction: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.0)
     fastdsac: FastDSACConfig = field(default_factory=FastDSACConfig)
 
     # Absent from the YAML; normalization materializes these defaults.
