@@ -218,6 +218,9 @@ class DriveEnvConfig:
     termination_mode: bool = MISSING
     inactive_agent_threshold: float = _constrained_field(PROBABILITY_CONSTRAINT)
     init_step: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT)
+    policy_selection_start_frame: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=0)
+    policy_selection_end_frame: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=10)
+    policy_min_path_distance_m: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=15.0)
     init_step_min_horizon: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
     stagger_first_episode: bool = MISSING
     control_mode: ControlMode = MISSING
@@ -604,6 +607,10 @@ def _validate_cross_field_constraints(config, context):
         _raise_config_error(context, "env.num_agents", "must be at least env.min_agents_per_env")
     if env["init_step"] >= env["scenario_length"]:
         _raise_config_error(context, "env.init_step", "must be smaller than env.scenario_length")
+    if env["policy_selection_start_frame"] > env["policy_selection_end_frame"]:
+        _raise_config_error(context, "env.policy_selection_start_frame", "must not exceed policy_selection_end_frame")
+    if env["policy_selection_end_frame"] >= env["scenario_length"]:
+        _raise_config_error(context, "env.policy_selection_end_frame", "must be smaller than env.scenario_length")
     if env["min_goal_spacing"] > env["max_goal_spacing"]:
         _raise_config_error(context, "env.min_goal_spacing", "must not exceed env.max_goal_spacing")
     if env["partner_blindness_prob_min"] > env["partner_blindness_prob"]:
