@@ -1,6 +1,10 @@
 static bool validate_womd_roles(const Drive *env) {
+    if (!env->has_womd_identity) {
+        fprintf(stderr, "[ERROR] -> Missing WOMDID01 in %s; reconvert the original WOMD TFRecord.\n", env->scenario_id);
+        return false;
+    }
     int sdc = env->womd_sdc_idx;
-    if (strcmp(env->womd_scenario_id, env->scenario_id) != 0 || env->simulation_mode != SIMULATION_MODE_REPLAY || sdc < 0 || sdc >= env->num_total_agents
+    if (env->scenario_id[0] == '\0' || env->simulation_mode != SIMULATION_MODE_REPLAY || sdc < 0 || sdc >= env->num_total_agents
         || env->womd_sdc_track_index < 0 || env->num_policy_agents < 1
         || env->init_step < 0 || env->init_step >= env->scenario_length || env->scenario_length >= env->log_length
         || !isfinite(env->log_dt) || env->log_dt <= 0 || !isfinite(env->dt) || env->dt <= 0

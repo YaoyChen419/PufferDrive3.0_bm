@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include "constants.h"
 
 #include <stdlib.h>
@@ -20,6 +21,8 @@ static inline int is_road_grid_candidate(int type) {
 
 struct Agent {
     int id;
+    int32_t womd_track_id;
+    uint32_t womd_track_index;
     int type;
 
     int trajectory_size;

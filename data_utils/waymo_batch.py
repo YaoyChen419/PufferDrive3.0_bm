@@ -4,9 +4,9 @@ import argparse
 from collections import Counter
 import json
 import math
-import os
 from pathlib import Path
 import re
+from shutil import copyfile
 import struct
 import sys
 from tempfile import TemporaryDirectory
@@ -19,7 +19,7 @@ from tools.waymo_converter.validator import validate_bin
 
 SPLITS = ("train", "validation", "test")
 MANIFEST_SCHEMA = "opengigaflow.waymo.native.v1"
-CONVERTER_VERSION = "structured-bin-v1/batch-v1"
+CONVERTER_VERSION = "structured-bin-v2/batch-v2"
 NATIVE_DT_TOLERANCE = .0001
 
 
@@ -68,37 +68,22 @@ def check_bundle(bin_path):
     raw = read_bin(bin_path)
     validate_bin(raw)
     scenario = raw["scenario_id"].split(b"\0", 1)[0].decode()
-    prefix = "" if bin_path.stem == "map" else f"{bin_path.stem}."
-    identity = read_json(bin_path.with_name(f"{prefix}vehicle_compatibility.json"))
-    index = read_json(bin_path.with_name(f"{prefix}bin_index_mapping.json"))
-    if identity["scenario_id"] != scenario or index["scenario_id"] != scenario:
-        raise ValueError(f"Scenario identity mismatch: {bin_path}")
+    identity = raw.get("waymo_identity")
+    if identity is None:
+        raise ValueError(f"Missing WOMDID01 in {bin_path}; reconvert the original WOMD TFRecord")
+    if not re.fullmatch(r"[0-9a-fA-F]{1,16}", scenario):
+        raise ValueError(f"Invalid embedded WOMD Scenario ID: {bin_path}")
     actors = raw["agents"]
-    if not actors or len(actors) != len(index["agents_by_index"]) or len(actors) != len(identity["vehicles"]):
-        raise ValueError(f"Missing agent mapping: {bin_path}")
-    ids = [int(track) for track in index["agents_by_index"]]
-    if len(ids) != len(set(ids)) or any(
-        row["track_id"] != ids[i] or row["bin_index"] != i for i, row in enumerate(identity["vehicles"])
-    ):
-        raise ValueError(f"Duplicate or inconsistent track mapping: {bin_path}")
-    sdc = identity["bin_sdc_index"]
-    marked = [row for row in identity["vehicles"] if row["is_sdc"]]
-    if (not 0 <= sdc < len(actors) or len(marked) != 1 or marked[0]["bin_index"] != sdc
-            or marked[0]["track_id"] != ids[sdc] or marked[0]["spiced_index"] != identity["original_sdc_index"]):
-        raise ValueError(f"Invalid SDC mapping: {bin_path}")
-    if index["graph_road_indices"] != list(raw["lane_graph"]["lane_ids"]):
-        raise ValueError(f"LaneGraph index mapping mismatch: {bin_path}")
     n = raw["log_length"]
     dt = raw["log_dt"]
-    if (n != 91 or identity["n_frames"] != n or not math.isfinite(dt) or dt <= 0
-            or abs(identity["log_dt_s"] - dt) > 1e-8 or any(actor["T"] != n for actor in actors)
+    if (n != 91 or not math.isfinite(dt) or dt <= 0 or any(actor["T"] != n for actor in actors)
             or any(light["type"] == 1 and len(light["states"]) != n for light in raw["traffic"])):
         raise ValueError(f"Invalid replay timeline: {bin_path}")
     if any(i < 0 or i >= len(actors) for i in (*raw["tracks_to_predict"], *raw["objects_of_interest"])):
         raise ValueError(f"Invalid target track index: {bin_path}")
     if any(not all(np.isfinite(a["cols"][key])) for a in actors for key in ("x", "y", "z", "h", "vx", "vy")):
         raise ValueError(f"Nonfinite trajectory data: {bin_path}")
-    return dict(scenario=scenario, dt_s=dt, sdc_track_id=ids[sdc])
+    return dict(scenario=scenario, dt_s=dt, sdc_track_id=identity["tracks"][identity["sdc_agent_index"]][1])
 
 
 def when_fixed_dt(actual, requested, tolerance):
@@ -210,15 +195,17 @@ def publish(args):
     inventory = read_json(root / "conversion_manifest.json")
     if inventory["file_errors"] or inventory["counts"].get("failed") or inventory["counts"].get("duplicate_across_splits"):
         raise ValueError("Resolve failed conversions or cross-split duplicate scenarios before publishing")
-    destination = root / args.publish_dir
+    destination = args.destination.resolve()
     if destination.exists():
         raise FileExistsError(f"Publication already exists: {destination}")
     config = load_config("opengigaflow", ["+waymo=native_jerk"])["env"]
     fixed_dt = inventory["settings"]["fixed_dt"]
     manifest = dict(schema=MANIFEST_SCHEMA, converter=CONVERTER_VERSION, dt_s=fixed_dt, splits={}, excluded=[])
-    with TemporaryDirectory(prefix=".publish-", dir=root) as scratch:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".waymo-", dir=destination.parent) as scratch:
         stage = Path(scratch) / "output"
         stage.mkdir()
+        seen = set()
         for row in inventory["records"]:
             if row["status"] != "converted":
                 continue
@@ -227,6 +214,11 @@ def publish(args):
                 manifest["excluded"].append(dict(scenario=row["scenario"], reason="fixed_dt", dt_s=row["dt_s"]))
                 continue
             native = check_bundle(bin_path)
+            if native["scenario"] != row["scenario"] or native["scenario"] in seen:
+                raise ValueError(f"Duplicate or inconsistent WOMD Scenario ID: {bin_path}")
+            seen.add(native["scenario"])
+            if not when_fixed_dt(native["dt_s"], fixed_dt, NATIVE_DT_TOLERANCE):
+                raise ValueError(f"BIN incompatible with the publication timestep: {bin_path}")
             try:
                 env = Drive(**(config | dict(map_dir=str(bin_path), num_maps=1, num_agents=1,
                                              num_policy_agents=1, dt=fixed_dt)), seed=42)
@@ -246,48 +238,55 @@ def publish(args):
             target = stage / split
             target.mkdir(exist_ok=True)
             entry = manifest["splits"].setdefault(split, dict(map_dir=split, maps=[]))
-            stem = native["scenario"]
-            files = {}
-            for suffix, source_name in ((".bin", "map.bin"), (".vehicle_compatibility.json", "vehicle_compatibility.json"),
-                                        (".bin_index_mapping.json", "bin_index_mapping.json")):
-                link = target / f"{stem}{suffix}"
-                source_file = bin_path.with_name(source_name)
-                link.symlink_to(os.path.relpath(source_file, link.parent))
-                files[suffix] = link.name
-            entry["maps"].append(dict(**native, file=files[".bin"], source_record=row["record"], shard=row["shard"]))
+            filename = f'{native["scenario"]}.bin'
+            copyfile(bin_path, target / filename)
+            entry["maps"].append(dict(**native, file=filename, source_record=row["record"], shard=row["shard"]))
         if not manifest["splits"]:
             raise ValueError("No fixed-dt maps passed native Reset")
-        # Link paths are computed for the published directory, not the staging depth.
-        for link in stage.glob("*/*"):
-            original = link.resolve(strict=True)
-            published_parent = destination / link.parent.relative_to(stage)
-            link.unlink()
-            link.symlink_to(os.path.relpath(original, published_parent))
         write_json(stage / "manifest.json", manifest)
         stage.rename(destination)
     print(destination / "manifest.json")
     return 0
 
 
-def check_manifest(args):
-    manifest_path = args.manifest.resolve()
-    doc = read_json(manifest_path)
-    if doc["schema"] != MANIFEST_SCHEMA:
-        raise ValueError("Expected a published native WOMD manifest")
+def check_dataset(args):
+    path = args.path.resolve()
+    fixed_dt = args.dt
+    if path.is_dir():
+        directories = [path / split for split in SPLITS if (path / split).is_dir()]
+        groups = [(directory, None) for directory in directories or [path]]
+    else:
+        doc = read_json(path)
+        if doc["schema"] != MANIFEST_SCHEMA:
+            raise ValueError("Expected a native WOMD manifest or a BIN directory")
+        fixed_dt = doc["dt_s"]
+        groups = []
+        for split, group in doc["splits"].items():
+            if split not in SPLITS or group["map_dir"] != split:
+                raise ValueError(f"Invalid manifest split: {split}")
+            entries = {entry["file"]: entry for entry in group["maps"]}
+            if len(entries) != len(group["maps"]):
+                raise ValueError(f"Duplicate BIN names in manifest: {split}")
+            groups.append((path.parent / split, entries))
+    if not math.isfinite(fixed_dt) or fixed_dt <= 0 or not groups:
+        raise ValueError("Invalid dataset timestep or empty dataset")
     seen = set()
-    for split, group in doc["splits"].items():
-        directory = manifest_path.parent / group["map_dir"]
+    for directory, entries in groups:
         files = sorted(directory.glob("*.bin"))
-        if {p.name for p in files} != {entry["file"] for entry in group["maps"]}:
-            raise ValueError(f"Map pool differs from the manifest: {split}")
-        for path in files:
-            native = check_bundle(path)
-            if native["scenario"] in seen or path.stem != native["scenario"]:
-                raise ValueError(f"Duplicate or inconsistent identity: {path}")
-            if not when_fixed_dt(native["dt_s"], doc["dt_s"], NATIVE_DT_TOLERANCE):
-                raise ValueError(f"BIN incompatible with the manifest timestep: {path}")
+        if not files or (entries is not None and {f.name for f in files} != entries.keys()):
+            raise ValueError(f"Empty BIN pool or pool differs from the manifest: {directory}")
+        for binary in files:
+            if binary.is_symlink() or not binary.is_file():
+                raise ValueError(f"Expected an actual BIN file: {binary}")
+            native = check_bundle(binary)
+            if native["scenario"] in seen:
+                raise ValueError(f"Duplicate embedded WOMD Scenario ID: {binary}")
+            if entries is not None and any(entries[binary.name].get(k) != native[k] for k in native):
+                raise ValueError(f"BIN identity differs from the manifest: {binary}")
+            if not when_fixed_dt(native["dt_s"], fixed_dt, NATIVE_DT_TOLERANCE):
+                raise ValueError(f"BIN incompatible with the dataset timestep: {binary}")
             seen.add(native["scenario"])
-        print(f"{split}: {len(files)} native BIN and sidecars checked")
+        print(f"{directory}: {len(files)} self-contained native BIN files checked")
     return 0
 
 
@@ -307,11 +306,12 @@ def main():
     batch.set_defaults(handler=convert_batch)
     publish_parser = commands.add_parser("publish")
     publish_parser.add_argument("--output", type=Path, required=True)
-    publish_parser.add_argument("--publish-dir", default="published")
+    publish_parser.add_argument("--destination", type=Path, default=Path("opengigaflow/resources/waymo"))
     publish_parser.set_defaults(handler=publish)
     verify = commands.add_parser("check")
-    verify.add_argument("manifest", type=Path)
-    verify.set_defaults(handler=check_manifest)
+    verify.add_argument("path", type=Path, help="Flat BIN directory, split root or optional manifest")
+    verify.add_argument("--dt", type=float, default=.1)
+    verify.set_defaults(handler=check_dataset)
     args = parser.parse_args()
     if args.command == "convert":
         if args.dataset_manifest and (args.inputs or args.split) or not args.dataset_manifest and not (args.inputs and args.split):
@@ -319,8 +319,6 @@ def main():
         if (not math.isfinite(args.fixed_dt) or args.fixed_dt <= 0 or not 0 < args.dt_tolerance <= NATIVE_DT_TOLERANCE
                 or args.limit_per_shard is not None and args.limit_per_shard <= 0):
             parser.error("Invalid dt, tolerance or record limit")
-    if args.command == "publish" and (not re.fullmatch(r"[a-zA-Z0-9_-]+", args.publish_dir)):
-        parser.error("--publish-dir must be a single directory name")
     try:
         return args.handler(args)
     except (OSError, RuntimeError, ValueError, AssertionError, struct.error) as exc:

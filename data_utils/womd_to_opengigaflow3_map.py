@@ -84,10 +84,14 @@ def _pack_agents(proto, converted, origin, projection):
     projection.update(log_length=count, log_dt=dt,
                       objects_of_interest=[id_to_index[x] for x in proto.objects_of_interest],
                       tracks_to_predict=[by_index[p.track_index] for p in proto.tracks_to_predict])
+    projection["waymo_identity"] = dict(sdc_agent_index=by_index[sdc], sdc_track_index=sdc,
+                                        tracks=tuple(zip(order, source_ids, strict=True)))
     return tuple(source_ids), expected, drift
 
 
 def _verify_round_trip(actual, expected):
+    if actual["waymo_identity"] != expected["waymo_identity"]:
+        raise ValueError("BIN round trip changed Waymo identity")
     for section in ("roads", "traffic", "agents", "objects"):
         if len(actual[section]) != len(expected[section]):
             raise ValueError(f"BIN round trip changed {section} count")
@@ -166,7 +170,7 @@ def convert(input_path, record, directory, args, spiced, *, proto=None, keep_spi
             json_codec.dump(model, stage / f"{name}.json")
         _json(stage / "lane_width_quality.json", widths)
         _json(stage / "vehicle_compatibility.json", dict(
-            scenario_id=proto.scenario_id, original_sdc_index=proto.sdc_track_index, bin_sdc_index=0,
+            scenario_id=proto.scenario_id, original_sdc_index=proto.sdc_track_index, bin_sdc_index=projection["waymo_identity"]["sdc_agent_index"],
             n_frames=projection["log_length"], log_dt_s=projection["log_dt"],
             vehicle_origin_xyz=canonical.metadata.frame.source_origin, vehicles=actors,
             max_log_timing_drift_s=drift, original_scenario_roundtrip=True, native_tracks_roundtrip=True))
@@ -176,7 +180,7 @@ def convert(input_path, record, directory, args, spiced, *, proto=None, keep_spi
                       source_file=input_path.name, record_index=record, source_split=args.split,
                       endpoint_gap_threshold_m=args.max_connection_gap_m,
                       geometry_simplify_tolerance_m=args.geometry_tolerance_m,
-                      signal_records=signals, signal_omissions=skipped, optional_bin_sections=["TLPHASE1", "LANEWID1"],
+                      signal_records=signals, signal_omissions=skipped, optional_bin_sections=["TLPHASE1", "LANEWID1", "WOMDID01"],
                       width_side_samples=dict(Counter(side["kind"] for points in widths.values()
                                                       for point in points for side in point)))
         _json(stage / "conversion_report.json", report)

@@ -1,12 +1,15 @@
 """Read and write OpenGigaFlow map .bin files."""
 
 import struct
+from zlib import crc32
 from pathlib import Path
 
 
 TRAFFIC_PHASE_SECTION_TAG = b"TLPHASE1"
 LANE_WIDTH_SECTION_TAG = b"LANEWID1"
 SPEED_ZONE_SECTION_TAG = b"SPDZONE1"
+WAYMO_IDENTITY_TAG = b"WOMDID01"
+WAYMO_IDENTITY_VERSION = 1
 AGENT_FLOAT_COLUMNS = ("x", "y", "z", "h", "vx", "vy", "len", "wid", "hgt")
 
 
@@ -33,6 +36,41 @@ def _read_i_list(f):
 
 def _write_i_list(f, values):
     f.write(struct.pack(f"<i{len(values)}i", len(values), *values))
+
+
+def _validate_waymo_identity(identity, count):
+    sdc_agent = identity["sdc_agent_index"]
+    sdc_track = identity["sdc_track_index"]
+    tracks = identity["tracks"]
+    if (count != len(tracks) or not 0 <= sdc_agent < count
+            or tracks[sdc_agent][0] != sdc_track):
+        raise ValueError("Invalid WOMDID01 count or SDC mapping")
+    if set(index for index, _ in tracks) != set(range(count)):
+        raise ValueError("Invalid WOMDID01 source track indices")
+    if len({track_id for _, track_id in tracks}) != count:
+        raise ValueError("Duplicate WOMDID01 source Track ID")
+
+
+def _read_waymo_identity(f, count):
+    try:
+        version, length = _read("<II", f)
+        if version != WAYMO_IDENTITY_VERSION:
+            raise ValueError(f"Unsupported WOMDID01 version: {version}")
+        if length != 12 + 8 * count:
+            raise ValueError("Invalid WOMDID01 payload length")
+        payload = f.read(length)
+        (checksum,) = _read("<I", f)
+        if len(payload) != length or crc32(payload) != checksum:
+            raise ValueError("Invalid WOMDID01 length or CRC32")
+        stored_count, sdc_agent, sdc_track = struct.unpack_from("<III", payload)
+        if stored_count != count:
+            raise ValueError("Invalid WOMDID01 agent count")
+        tracks = tuple(struct.iter_unpack("<Ii", memoryview(payload)[12:]))
+    except struct.error as exc:
+        raise ValueError("Truncated WOMDID01 section") from exc
+    identity = dict(sdc_agent_index=sdc_agent, sdc_track_index=sdc_track, tracks=tracks)
+    _validate_waymo_identity(identity, count)
+    return identity
 
 
 def read_bin(path: Path) -> dict:
@@ -121,29 +159,30 @@ def read_bin(path: Path) -> dict:
         objects_of_interest = _read_i_list(f)
         tracks_to_predict = _read_i_list(f)
 
-        phase_tag = f.read(len(TRAFFIC_PHASE_SECTION_TAG))
-        has_phase_section = phase_tag == TRAFFIC_PHASE_SECTION_TAG
-        assert has_phase_section or phase_tag == b"", f"unexpected bytes after metadata in {path}"
+        tag = f.read(8)
+        has_phase_section = tag == TRAFFIC_PHASE_SECTION_TAG
         for t in traffic:
             t["junction_id"], t["phase_idx"] = _read("<ii", f) if has_phase_section else (-1, -1)
+        if has_phase_section:
+            tag = f.read(8)
 
-        width_tag = f.read(len(LANE_WIDTH_SECTION_TAG))
-        has_width_section = width_tag == LANE_WIDTH_SECTION_TAG
-        assert has_width_section or width_tag == b"", f"unexpected bytes after phase section in {path}"
+        has_width_section = has_phase_section and tag == LANE_WIDTH_SECTION_TAG
         if has_width_section:
             for r in roads:
                 if _is_lane(r["type"]):
                     r["widths"] = _read_f_array(f, r["S"])
+            tag = f.read(8)
 
-        zone_tag = f.read(len(SPEED_ZONE_SECTION_TAG))
-        has_zone_section = zone_tag == SPEED_ZONE_SECTION_TAG
-        assert has_zone_section or zone_tag == b"", f"unexpected bytes after width section in {path}"
+        has_zone_section = has_width_section and tag == SPEED_ZONE_SECTION_TAG
         for r in roads:
             if _is_lane(r["type"]):
                 (r["speed_zone_idx"],) = _read("<i", f) if has_zone_section else (-1,)
+        if has_zone_section:
+            tag = f.read(8)
 
-        trailing = f.read()
-        assert not trailing, f"{len(trailing)} unparsed trailing bytes in {path}"
+        waymo_identity = _read_waymo_identity(f, num_agents) if tag == WAYMO_IDENTITY_TAG else None
+        if tag not in (b"", WAYMO_IDENTITY_TAG) or f.read(1):
+            raise ValueError(f"Unexpected or trailing map section in {path}")
 
     return {
         "agents": agents,
@@ -160,10 +199,17 @@ def read_bin(path: Path) -> dict:
         "has_phase_section": has_phase_section,
         "has_width_section": has_width_section,
         "has_zone_section": has_zone_section,
+        **({"waymo_identity": waymo_identity} if waymo_identity is not None else {}),
     }
 
 
 def write_bin(data: dict, path: Path):
+    identity = data.get("waymo_identity")
+    if identity is not None:
+        count = len(data["agents"])
+        _validate_waymo_identity(identity, count)
+        payload = struct.pack("<III", count, identity["sdc_agent_index"], identity["sdc_track_index"])
+        payload += b"".join(struct.pack("<Ii", *track) for track in identity["tracks"])
     with open(path, "wb") as f:
         agents, roads, traffic, objects = data["agents"], data["roads"], data["traffic"], data["objects"]
         lane_roads = [r for r in roads if _is_lane(r["type"])]
@@ -217,3 +263,9 @@ def write_bin(data: dict, path: Path):
             f.write(SPEED_ZONE_SECTION_TAG)
             for r in lane_roads:
                 f.write(struct.pack("<i", r["speed_zone_idx"]))
+
+        if identity is not None:
+            f.write(WAYMO_IDENTITY_TAG)
+            f.write(struct.pack("<II", WAYMO_IDENTITY_VERSION, len(payload)))
+            f.write(payload)
+            f.write(struct.pack("<I", crc32(payload)))

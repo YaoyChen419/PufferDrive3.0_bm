@@ -642,6 +642,10 @@ static inline const GridMapEntity *neighbor_cursor_next(Drive *env, NeighborCurs
 #define TRAFFIC_PHASE_SECTION_TAG "TLPHASE1"
 #define LANE_WIDTH_SECTION_TAG "LANEWID1"
 #define SPEED_ZONE_SECTION_TAG "SPDZONE1"
+#define WOMD_IDENTITY_SECTION_TAG "WOMDID01"
+#define WOMD_IDENTITY_VERSION 1
+#define WOMD_IDENTITY_HEADER_BYTES 12
+#define WOMD_IDENTITY_TRACK_BYTES 8
 // x, y, z, heading, vx, vy, length, width, height; the int valid array follows them
 #define TRAJECTORY_FLOAT_ARRAY_COUNT 9
 // bytes of one trajectory step: the float arrays plus the int valid flag
@@ -650,20 +654,12 @@ static inline const GridMapEntity *neighbor_cursor_next(Drive *env, NeighborCurs
 #define ROAD_POINT_ARRAY_COUNT 4
 
 // Optional tail section; files written before it existed end right after the metadata.
-static int load_traffic_phase_section(FILE *file, Drive *drive) {
-    char tag[MAP_SECTION_TAG_LEN];
-    size_t tag_bytes_read = fread(tag, sizeof(char), MAP_SECTION_TAG_LEN, file);
-    if (tag_bytes_read == 0) {
+static int load_traffic_phase_section(FILE *file, Drive *drive, bool has_section) {
+    if (!has_section) {
         for (int i = 0; i < drive->num_traffic_elements; i++) {
             drive->traffic_elements[i].junction_id = -1;
         }
         return 0;
-    }
-    if (tag_bytes_read != MAP_SECTION_TAG_LEN || memcmp(tag, TRAFFIC_PHASE_SECTION_TAG, MAP_SECTION_TAG_LEN) != 0) {
-        printf(
-            "[ERROR] -> Unexpected bytes after map metadata (expected EOF or %s section).\n",
-            TRAFFIC_PHASE_SECTION_TAG);
-        return -1;
     }
     for (int i = 0; i < drive->num_traffic_elements; i++) {
         TrafficControlElement *tc = &drive->traffic_elements[i];
@@ -687,18 +683,7 @@ static int load_traffic_phase_section(FILE *file, Drive *drive) {
 }
 
 // Optional tail section; files without it get LANE_WIDTH for every lane point.
-static int load_lane_width_section(FILE *file, Drive *drive) {
-    char tag[MAP_SECTION_TAG_LEN];
-    size_t tag_bytes_read = fread(tag, sizeof(char), MAP_SECTION_TAG_LEN, file);
-    int has_section
-        = tag_bytes_read == MAP_SECTION_TAG_LEN && memcmp(tag, LANE_WIDTH_SECTION_TAG, MAP_SECTION_TAG_LEN) == 0;
-    if (tag_bytes_read != 0 && !has_section) {
-        printf(
-            "[ERROR] -> Unexpected bytes after %s section (expected EOF or %s).\n",
-            TRAFFIC_PHASE_SECTION_TAG,
-            LANE_WIDTH_SECTION_TAG);
-        return -1;
-    }
+static int load_lane_width_section(FILE *file, Drive *drive, bool has_section) {
     for (int i = 0; i < drive->num_road_elements; i++) {
         RoadMapElement *road = &drive->road_elements[i];
         if (!is_road_lane(road->type)) {
@@ -706,6 +691,9 @@ static int load_lane_width_section(FILE *file, Drive *drive) {
         }
         int slen = road->segment_size;
         road->widths = (float *) malloc(slen * sizeof(float));
+        if (slen > 0 && road->widths == NULL) {
+            return -1;
+        }
         if (!has_section) {
             for (int p = 0; p < slen; p++) {
                 road->widths[p] = LANE_WIDTH;
@@ -728,18 +716,7 @@ static int load_lane_width_section(FILE *file, Drive *drive) {
 }
 
 // Optional tail section; files without it get -1 (no zone) for every lane.
-static int load_speed_zone_section(FILE *file, Drive *drive) {
-    char tag[MAP_SECTION_TAG_LEN];
-    size_t tag_bytes_read = fread(tag, sizeof(char), MAP_SECTION_TAG_LEN, file);
-    int has_section
-        = tag_bytes_read == MAP_SECTION_TAG_LEN && memcmp(tag, SPEED_ZONE_SECTION_TAG, MAP_SECTION_TAG_LEN) == 0;
-    if (tag_bytes_read != 0 && !has_section) {
-        printf(
-            "[ERROR] -> Unexpected bytes after %s section (expected EOF or %s).\n",
-            LANE_WIDTH_SECTION_TAG,
-            SPEED_ZONE_SECTION_TAG);
-        return -1;
-    }
+static int load_speed_zone_section(FILE *file, Drive *drive, bool has_section) {
     int lane_count = 0;
     for (int i = 0; i < drive->num_road_elements; i++) {
         lane_count += is_road_lane(drive->road_elements[i].type);
@@ -762,11 +739,6 @@ static int load_speed_zone_section(FILE *file, Drive *drive) {
         if (road->speed_zone_idx + 1 > drive->num_speed_zones) {
             drive->num_speed_zones = road->speed_zone_idx + 1;
         }
-    }
-    char trailing_byte;
-    if (fread(&trailing_byte, sizeof(char), 1, file) == 1) {
-        printf("[ERROR] -> Trailing bytes after %s section.\n", SPEED_ZONE_SECTION_TAG);
-        return -1;
     }
     return 0;
 }
@@ -987,6 +959,142 @@ static int load_lane_graph_section(FILE *file, Drive *drive) {
     return 0;
 }
 
+static uint32_t read_u32_le(const unsigned char *bytes) {
+    return (uint32_t) bytes[0] | (uint32_t) bytes[1] << 8 | (uint32_t) bytes[2] << 16 | (uint32_t) bytes[3] << 24;
+}
+
+static uint32_t womd_crc32(const unsigned char *bytes, size_t length) {
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < length; i++) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ ((crc & 1u) ? UINT32_C(0xEDB88320) : 0u);
+        }
+    }
+    return crc ^ UINT32_MAX;
+}
+
+static int compare_track_ids(const void *left, const void *right) {
+    int32_t a = *(const int32_t *) left;
+    int32_t b = *(const int32_t *) right;
+    return (a > b) - (a < b);
+}
+
+static int load_womd_identity(FILE *file, Drive *drive) {
+    unsigned char header[8], checksum[4];
+    if (fread(header, 1, sizeof(header), file) != sizeof(header)) {
+        fprintf(stderr, "[ERROR] -> Truncated WOMDID01 header.\n");
+        return -1;
+    }
+    uint32_t version = read_u32_le(header);
+    if (version != WOMD_IDENTITY_VERSION) {
+        fprintf(stderr, "[ERROR] -> Unsupported WOMDID01 version: %u.\n", version);
+        return -1;
+    }
+    uint32_t length = read_u32_le(header + 4);
+    uint32_t count = (uint32_t) drive->num_total_agents;
+    if (count == 0 || length != WOMD_IDENTITY_HEADER_BYTES + (uint64_t) WOMD_IDENTITY_TRACK_BYTES * count
+        || !count_fits_file(file, (uint64_t) length + sizeof(checksum), 1)) {
+        fprintf(stderr, "[ERROR] -> Invalid or truncated WOMDID01 length.\n");
+        return -1;
+    }
+    unsigned char *payload = malloc(length);
+    unsigned char *seen = calloc(count, sizeof(*seen));
+    int32_t *track_ids = malloc(count * sizeof(*track_ids));
+    const char *error = "Invalid or truncated WOMDID01 CRC32";
+    if (payload == NULL || seen == NULL || track_ids == NULL) {
+        error = "Unable to allocate WOMDID01 mapping";
+        goto cleanup;
+    }
+    if (fread(payload, 1, length, file) != length
+        || fread(checksum, 1, sizeof(checksum), file) != sizeof(checksum)
+        || womd_crc32(payload, length) != read_u32_le(checksum)) {
+        goto cleanup;
+    }
+    uint32_t sdc_agent = read_u32_le(payload + 4);
+    uint32_t sdc_track = read_u32_le(payload + 8);
+    if (read_u32_le(payload) != count || sdc_agent >= count || sdc_track >= count) {
+        error = "Invalid WOMDID01 agent count or SDC index";
+        goto cleanup;
+    }
+    const unsigned char *track = payload + WOMD_IDENTITY_HEADER_BYTES;
+    for (uint32_t i = 0; i < count; i++, track += WOMD_IDENTITY_TRACK_BYTES) {
+        uint32_t source_index = read_u32_le(track);
+        if (source_index >= count || seen[source_index] || (i == sdc_agent && source_index != sdc_track)) {
+            error = "Invalid WOMDID01 source track index or SDC mapping";
+            goto cleanup;
+        }
+        seen[source_index] = 1;
+        uint32_t track_bits = read_u32_le(track + 4);
+        memcpy(&track_ids[i], &track_bits, sizeof(track_bits));
+        drive->agents[i].womd_track_index = source_index;
+        drive->agents[i].womd_track_id = track_ids[i];
+    }
+    qsort(track_ids, count, sizeof(*track_ids), compare_track_ids);
+    for (uint32_t i = 1; i < count; i++) {
+        if (track_ids[i] == track_ids[i - 1]) {
+            error = "Duplicate WOMDID01 source Track ID";
+            goto cleanup;
+        }
+    }
+    drive->womd_sdc_idx = (int) sdc_agent;
+    drive->womd_sdc_track_index = (int) sdc_track;
+    drive->has_womd_identity = true;
+    error = NULL;
+
+cleanup:
+    free(payload);
+    free(seen);
+    free(track_ids);
+    if (error != NULL) {
+        fprintf(stderr, "[ERROR] -> %s.\n", error);
+        return -1;
+    }
+    return 0;
+}
+
+static int next_map_section(FILE *file, char tag[MAP_SECTION_TAG_LEN + 1]) {
+    memset(tag, 0, MAP_SECTION_TAG_LEN + 1);
+    size_t bytes = fread(tag, 1, MAP_SECTION_TAG_LEN, file);
+    if ((bytes == 0 && !ferror(file)) || bytes == MAP_SECTION_TAG_LEN) {
+        tag[bytes] = '\0';
+        return 0;
+    }
+    fprintf(stderr, "[ERROR] -> Truncated map section tag.\n");
+    return -1;
+}
+
+static int load_map_tail(FILE *file, Drive *drive) {
+    char tag[MAP_SECTION_TAG_LEN + 1];
+    if (next_map_section(file, tag) != 0) {
+        return -1;
+    }
+    bool has_phase = memcmp(tag, TRAFFIC_PHASE_SECTION_TAG, MAP_SECTION_TAG_LEN) == 0;
+    if (load_traffic_phase_section(file, drive, has_phase) != 0 || (has_phase && next_map_section(file, tag) != 0)) {
+        return -1;
+    }
+    bool has_width = has_phase && memcmp(tag, LANE_WIDTH_SECTION_TAG, MAP_SECTION_TAG_LEN) == 0;
+    if (load_lane_width_section(file, drive, has_width) != 0 || (has_width && next_map_section(file, tag) != 0)) {
+        return -1;
+    }
+    bool has_zone = has_width && memcmp(tag, SPEED_ZONE_SECTION_TAG, MAP_SECTION_TAG_LEN) == 0;
+    if (load_speed_zone_section(file, drive, has_zone) != 0 || (has_zone && next_map_section(file, tag) != 0)) {
+        return -1;
+    }
+    if (memcmp(tag, WOMD_IDENTITY_SECTION_TAG, MAP_SECTION_TAG_LEN) == 0) {
+        if (load_womd_identity(file, drive) != 0) {
+            return -1;
+        }
+        if (fgetc(file) == EOF && !ferror(file)) {
+            return 0;
+        }
+    } else if (feof(file) && tag[0] == '\0') {
+        return 0;
+    }
+    fprintf(stderr, "[ERROR] -> Unknown or trailing map section.\n");
+    return -1;
+}
+
 static int load_map_sections(FILE *file, Drive *drive) {
     int num_total_agents, num_roads, num_traffic, num_objects;
     if (fread(&num_total_agents, sizeof(int), 1, file) != 1 || fread(&num_roads, sizeof(int), 1, file) != 1
@@ -1058,11 +1166,7 @@ static int load_map_sections(FILE *file, Drive *drive) {
     }
     drive->scenario_id[sizeof(drive->scenario_id) - 1] = '\0';
     drive->dataset_name[sizeof(drive->dataset_name) - 1] = '\0';
-    if (load_traffic_phase_section(file, drive) != 0 || load_lane_width_section(file, drive) != 0
-        || load_speed_zone_section(file, drive) != 0) {
-        return -1;
-    }
-    return 0;
+    return load_map_tail(file, drive);
 }
 
 int load_map_binary(const char *filename, Drive *drive) {
@@ -1070,6 +1174,7 @@ int load_map_binary(const char *filename, Drive *drive) {
     if (!file) {
         return -1;
     }
+    drive->has_womd_identity = false;
     int status = load_map_sections(file, drive);
     fclose(file);
     return status;

@@ -198,7 +198,7 @@ struct Drive {
     int num_policy_agents;
     int womd_sdc_idx;
     int womd_sdc_track_index;
-    char womd_scenario_id[17];
+    bool has_womd_identity;
     int collision_behavior;
     int offroad_behavior;
     int traffic_light_behavior;

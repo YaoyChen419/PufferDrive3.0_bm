@@ -118,6 +118,9 @@ static PyObject *agent_state_list(const Drive *env) {
             || set_dict_item(agent_dict, "sim_width", PyFloat_FromDouble((double) agent->sim_width)) < 0
             || set_dict_item(agent_dict, "current_goal_x", PyFloat_FromDouble((double) agent->current_goal_x)) < 0
             || set_dict_item(agent_dict, "current_goal_y", PyFloat_FromDouble((double) agent->current_goal_y)) < 0
+            || (env->has_womd_identity
+                && (set_dict_item(agent_dict, "womd_track_index", PyLong_FromUnsignedLong(agent->womd_track_index)) < 0
+                    || set_dict_item(agent_dict, "womd_track_id", PyLong_FromLong(agent->womd_track_id)) < 0))
             || set_dict_item(agent_dict, "mark_as_expert", PyLong_FromLong(agent->mark_as_expert)) < 0
             || set_float_list(agent_dict, "metrics_array", agent->metrics_array, NUM_METRICS) < 0) {
             Py_DECREF(agent_list);
@@ -184,6 +187,9 @@ static PyObject *my_get(Drive *env) {
         || set_dict_item(state, "num_traffic_elements", PyLong_FromLong(env->num_traffic_elements)) < 0
         || set_dict_item(state, "map_name", Py_BuildValue("z", env->map_name)) < 0
         || set_dict_item(state, "scenario_id", Py_BuildValue("z", scenario_id)) < 0
+        || (env->has_womd_identity
+            && (set_dict_item(state, "womd_sdc_agent_index", PyLong_FromLong(env->womd_sdc_idx)) < 0
+                || set_dict_item(state, "womd_sdc_track_index", PyLong_FromLong(env->womd_sdc_track_index)) < 0))
         || set_int_list(state, "active_agent_indices", env->active_agent_indices, env->active_agent_count) < 0
         || set_dict_item(state, "agents", agent_state_list(env)) < 0
         || set_dict_item(state, "road_elements", road_state_list(env)) < 0
@@ -201,24 +207,6 @@ static void free_probe_env(Drive *env) {
     free(env->static_agent_indices);
     free(env->expert_static_agent_indices);
     free(env);
-}
-
-static int unpack_womd_roles(PyObject *kwargs, Drive *env, const char *map_file) {
-    PyObject *metadata = PyDict_GetItemString(kwargs, "womd_scene_roles");
-    PyObject *entry = metadata && PyDict_Check(metadata) ? PyDict_GetItemString(metadata, map_file) : NULL;
-    const char *scenario_id;
-    if (!entry || !PyArg_ParseTuple(entry, "sii", &scenario_id, &env->womd_sdc_track_index, &env->womd_sdc_idx)) {
-        PyErr_Format(PyExc_ValueError, "Missing WOMD role metadata for %s", map_file);
-        return -1;
-    }
-    size_t scenario_len = strlen(scenario_id);
-    if (scenario_len == 0 || scenario_len >= sizeof(env->womd_scenario_id)) {
-        PyErr_Format(PyExc_ValueError, "Invalid WOMD scenario ID length for %s", map_file);
-        return -1;
-    }
-    memcpy(env->womd_scenario_id, scenario_id, scenario_len + 1);
-    env->num_policy_agents = unpack(kwargs, "num_policy_agents");
-    return PyErr_Occurred() ? -1 : 0;
 }
 
 static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
@@ -381,9 +369,12 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         if (uses_womd_roles(env)) {
             env->dt = (float) unpack(kwargs, "dt");
             env->scenario_length = unpack(kwargs, "scenario_length");
-            if (unpack_womd_roles(kwargs, env, map_file) != 0 || !validate_womd_roles(env)) {
+            env->num_policy_agents = unpack(kwargs, "num_policy_agents");
+            if (PyErr_Occurred() || !validate_womd_roles(env)) {
                 if (!PyErr_Occurred()) {
-                    PyErr_Format(PyExc_ValueError, "Invalid WOMD scenario %s", map_file);
+                    const char *message = env->has_womd_identity ? "Invalid WOMD scenario: %s"
+                        : "Missing WOMDID01 in %s; reconvert the original WOMD TFRecord";
+                    PyErr_Format(PyExc_ValueError, message, map_file);
                 }
                 free_probe_env(env);
                 Py_DECREF(agent_offsets);
@@ -716,11 +707,10 @@ static int my_init(Drive *env, PyObject *kwargs) {
     env->phantom_braking_trigger_prob = (float) unpack(kwargs, "phantom_braking_trigger_prob");
     env->phantom_braking_duration = (int) ceilf((float) unpack(kwargs, "phantom_braking_duration_seconds") / env->dt);
 
-    if (PyErr_Occurred()) {
-        return -1;
+    if (uses_womd_roles(env)) {
+        env->num_policy_agents = unpack(kwargs, "num_policy_agents");
     }
-    if (uses_womd_roles(env) && unpack_womd_roles(kwargs, env, env->map_name) != 0) {
-        c_close(env);
+    if (PyErr_Occurred()) {
         return -1;
     }
     if (init(env) != 0) {
