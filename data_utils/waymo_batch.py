@@ -20,7 +20,7 @@ from tools.waymo_converter.validator import validate_bin
 SPLITS = ("train", "validation", "test")
 CONVERSION_SPLITS = ("train", "validation")
 MANIFEST_SCHEMA = "opengigaflow.waymo.native.v1"
-CONVERTER_VERSION = "structured-bin-v3/batch-v3"
+CONVERTER_VERSION = "structured-bin-v4/batch-v4"
 NATIVE_DT_TOLERANCE = .0001
 
 
@@ -100,7 +100,7 @@ def convert_batch(args):
     screening = DEFAULT_SCREENING | (read_json(args.screening) if args.screening else {})
     if (screening.keys() != DEFAULT_SCREENING.keys() or any(
         not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0 for x in screening.values()
-    ) or type(screening["min_start_vehicles"]) is not int):
+    )):
         raise ValueError("Invalid screening JSON")
     source_description = [(split, str(path), path.stat().st_size, path.stat().st_mtime_ns)
                           for split, path in input_sources]
