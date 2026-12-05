@@ -244,6 +244,71 @@ def export_candidate(args):
     print("Candidate BIN saved; requires validation before training:", destination.resolve())
 
 
+def audit_map(args):
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+    data = load_native(args.bin)
+    if not 0 <= args.frame < FRAME_COUNT:
+        raise ValueError("Invalid audit frame")
+    compatibility = json.loads((args.bin.parent / "vehicle_compatibility.json").read_text())
+    origin = np.asarray(compatibility["vehicle_origin_xyz"], dtype=float)
+    descriptor_path = Path(__file__).resolve().parent / "waymo_converter/proto/scenario.pb"
+    descriptors = descriptor_pb2.FileDescriptorSet.FromString(descriptor_path.read_bytes())
+    pool = descriptor_pool.DescriptorPool()
+    for descriptor in descriptors.file:
+        pool.Add(descriptor)
+    scenario_type = message_factory.GetMessageClass(pool.FindMessageTypeByName("waymo.open_dataset.Scenario"))
+    scenario = scenario_type.FromString(args.source_pb.read_bytes())
+    scenario_id = data["scenario_id"].rstrip(b"\0").decode()
+    if scenario.scenario_id != scenario_id or compatibility["scenario_id"] != scenario_id:
+        raise ValueError("BIN, compatibility metadata and source Scenario must match")
+    if len(scenario.timestamps_seconds) != FRAME_COUNT or origin.shape != (3,):
+        raise ValueError("Unexpected source frame count or origin")
+    rows = []
+    for agent, (source_index, track_id) in zip(data["agents"], data["waymo_identity"]["tracks"]):
+        track = scenario.tracks[source_index]
+        if track.id != track_id or track.object_type != agent["type"]:
+            raise ValueError(f"Identity/type mismatch at BIN index {agent['id']}")
+        if len(track.states) != FRAME_COUNT:
+            raise ValueError("Source track frame count mismatch")
+        valid = np.asarray([state.valid for state in track.states], dtype=bool)
+        if not np.array_equal(valid, np.asarray(agent["cols"]["valid"], dtype=bool)):
+            raise ValueError(f"Validity mismatch at BIN index {agent['id']}")
+        source_xyz = np.asarray([[s.center_x,s.center_y,s.center_z] for s in track.states], dtype=np.float32)
+        expected_xyz = (source_xyz.astype(float)-origin).astype(np.float32)
+        actual_xyz = np.column_stack([agent["cols"][key] for key in ("x","y","z")])
+        max_error = float(np.max(np.abs(expected_xyz[valid]-actual_xyz[valid]))) if valid.any() else 0.
+        source_h = np.asarray([s.heading for s in track.states])
+        heading_delta = np.asarray(agent["cols"]["h"])-source_h
+        heading_error = float(np.max(np.abs(np.arctan2(np.sin(heading_delta[valid]), np.cos(heading_delta[valid]))))) if valid.any() else 0.
+        rows.append(dict(bin_index=agent["id"], track_id=int(track_id), source_track_index=source_index,
+                         valid_at_frame=bool(valid[args.frame]), valid_frames=int(valid.sum()),
+                         replay_only=bool(agent["mark_as_expert"]), position_error_m=max_error,
+                         heading_error_rad=heading_error,
+                         source_position_world=source_xyz[args.frame].astype(float).tolist(),
+                         bin_position_local=actual_xyz[args.frame].tolist()))
+    vehicles = [a for a in data["agents"] if a["type"] == 1 and a["cols"]["valid"][args.frame]]
+    overlaps = []
+    for first_index, first in enumerate(vehicles):
+        for second in vehicles[first_index+1:]:
+            first_box = [first["cols"][key][args.frame] for key in ("x","y","h","len","wid")]
+            second_box = [second["cols"][key][args.frame] for key in ("x","y","h","len","wid")]
+            if boxes_overlap(first_box, second_box):
+                overlaps.append([first["id"],second["id"]])
+    mismatches = [row["bin_index"] for row in rows
+                  if not np.isfinite(row["position_error_m"]) or not np.isfinite(row["heading_error_rad"])
+                  or row["position_error_m"] > 1e-3 or row["heading_error_rad"] > 1e-5]
+    report = dict(scenario_id=scenario_id, selected_frame=args.frame,
+                  visible_vehicles=len(vehicles), replay_only_visible_vehicles=sum(a["mark_as_expert"] != 0 for a in vehicles),
+                  actor_source_match=not mismatches, mismatched_bin_indices=mismatches,
+                  overlap_pairs_at_frame=overlaps, tracks=rows,
+                  note="Checks actor identity/validity/position/heading. Does not establish road geometry correctness or duplicate-track identity.")
+    with args.output.open("x") as handle:
+        json.dump(report, handle, indent=2, allow_nan=False)
+    print(json.dumps({key:value for key,value in report.items() if key != "tracks"}, indent=2))
+    print("Audit report:", args.output.resolve())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -261,8 +326,15 @@ def main():
     export.add_argument("--task", type=Path, required=True)
     export.add_argument("--preview", type=Path, required=True)
     export.add_argument("--output", type=Path, required=True)
+    audit = commands.add_parser("audit")
+    audit.add_argument("--bin", type=Path, required=True)
+    audit.add_argument("--source-pb", type=Path, required=True)
+    audit.add_argument("--frame", type=int, default=0)
+    audit.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "inspect":
+    if args.command == "audit":
+        audit_map(args)
+    elif args.command == "inspect":
         inspect_map(args)
     elif args.command == "prepare":
         prepare(args)
