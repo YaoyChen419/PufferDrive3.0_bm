@@ -110,6 +110,7 @@ class Drive(opengigaflow.VecEnv):
         pdm_horizon_s=4.0,
         replay_expert_agents=1,
         map_dir=None,
+        map_files_override=None,
         config_only=False,
         cache_domain_share=None,
         goal_regen_mode="finite",
@@ -420,7 +421,14 @@ class Drive(opengigaflow.VecEnv):
         self.init_step_min_horizon = int(init_step_min_horizon)
         self.stagger_first_episode = int(bool(stagger_first_episode))
         # map_dir: a directory of .bin maps, or one .bin file to pin training / eval to that map
-        if isinstance(map_dir, str) and os.path.isfile(map_dir) and map_dir.endswith(".bin"):
+        if map_files_override is not None:
+            if (not isinstance(map_files_override, list) or not map_files_override
+                    or any(not isinstance(path, str) or not path.endswith(".bin") or not os.path.isfile(path)
+                           for path in map_files_override)):
+                raise ValueError("map_files_override must be a non-empty list of existing BIN paths")
+            self.map_files = list(map_files_override)
+            self.num_maps = len(self.map_files)
+        elif isinstance(map_dir, str) and os.path.isfile(map_dir) and map_dir.endswith(".bin"):
             self.map_files = [map_dir]
         else:
             self.map_files = sorted(os.path.join(map_dir, f) for f in os.listdir(map_dir) if f.endswith(".bin"))
