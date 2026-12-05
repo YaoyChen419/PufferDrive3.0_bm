@@ -708,7 +708,11 @@ class Drive(opengigaflow.VecEnv):
             self.terminals[:] = 0
             self.truncations[:] = 0
             return (self.observations, self.rewards, self.terminals, self.truncations, [])
+        resample_action_mask = None
         if not self._resample_pending:
+            if (not self.eval_mode and self.resample_frequency > 0
+                    and (self.tick + 1) % self.resample_frequency == 0):
+                resample_action_mask = self.masks.copy()
             if self.capture_replay:
                 self._capture_replay_step()
             self.actions[:] = actions
@@ -725,7 +729,7 @@ class Drive(opengigaflow.VecEnv):
         if not self.eval_mode and not self._resample_pending:
             # Training resample is a truncation: expose the pre-resample state for the value bootstrap first.
             self._resample_pending = True
-            self.truncations[:] = 1
+            self.truncations |= resample_action_mask
             self.masks[:] = 0
             return (self.observations, self.rewards, self.terminals, self.truncations, info)
         self._resample_pending = False

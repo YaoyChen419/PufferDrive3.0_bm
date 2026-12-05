@@ -8,6 +8,3 @@ env:
   non_sdc_controller: replay
 policy:
   action_type: continuous
-vec:
-  backend: Serial
-  num_envs: 1

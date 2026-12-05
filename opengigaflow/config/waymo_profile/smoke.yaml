@@ -1,0 +1,11 @@
+# @package _global_
+env:
+  num_agents: 8
+  resample_frequency: 8
+vec:
+  backend: Serial
+  num_envs: 1
+train:
+  bptt_horizon: 16
+  minibatch_size: 128
+  max_minibatch_size: 128

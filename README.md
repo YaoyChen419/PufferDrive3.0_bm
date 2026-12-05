@@ -484,7 +484,11 @@ export STEPS=100000000
 )
 ~~~
 
-Waymo 预设使用 `Serial` 和 1 个环境便于首次启动。正式开卡时，在训练命令末尾按机器容量覆盖 `vec.backend`、`vec.num_envs`。PPO 单卡可先用 `train.minibatch_size=32768 train.max_minibatch_size=16384` 避开根配置的多卡批量。FastDSAC 预设的 Critic 批量为 `32768`。可用 `'fastdsac.policy_noise_by_action=[0.001,0.002]'` 分别配置纵向和横向目标动作截断半径。默认仍用 `fastdsac.policy_noise` 的标量半径。
+PPO 用 `+waymo=native_jerk`，FastDSAC 用 `+waymo=fastdsac`。两者共用原生并行默认值。`vec.backend=Multiprocessing`，`vec.num_envs=128`，`vec.num_workers=auto` 解析为 128，`vec.batch_size=auto` 解析为每批收发 64 个 worker。每个 worker 运行一个 Drive 容器，`env.num_agents=1024` 是每个容器的总策略槽位。Drive 可在一个容器内放入多个场景，Waymo 默认每个场景最多分配 8 个策略槽。单进程默认合计 131072 个槽位，需按机器 CPU、内存和显存容量决定是否通过 CLI 降低并发。两种算法使用同一组 `vec.*` 和 `env.*` 覆盖。Multiprocessing 要求 worker 数等于环境容器数，收发批量要整除容器数。FastDSAC 仍使用 Critic 批量 32768，按每条有效新增转移分配 4 次回放抽样额度，即每轮增加 `4 × 有效新增转移数 / 32768` 个 Critic 更新额度。
+
+两个正式预设均每 80 个 Drive tick 重建一批地图。91 帧日志的索引为 0–90，从 `init_step=10` 到 `scenario_length=90` 最多执行 80 个物理步。首回合错峰和提前结束会缩短单回合。Drive 的计数包含 C 端自动 Reset 包，换图后的新批次 Reset 包单独返回。场景可重复抽到。通过 `env.resample_frequency=<tick数>` 可覆盖周期。
+
+轻量启动时，在任一正式命令后显式追加 `+waymo_profile=smoke`。该配置使用 Serial、1 个 Drive 容器、8 个策略槽和 8 tick 换图，PPO rollout 长度为 16，minibatch 为 128。只做 FastDSAC 短测时，可再显式覆盖 `fastdsac.batch_size` 和 `fastdsac.learning_starts`。
 
 要指定划分，可创建输入清单，路径相对于该文件所在目录。然后把转换命令中的 `"$WOMD_INPUT" --split train` 换成 `--dataset-manifest /path/to/input.json`。各划分的 Scenario ID 必须互斥。
 

@@ -10,6 +10,6 @@ env:
   init_step: 10
   scenario_length: 90
   dt: 0.0999944434
-  resample_frequency: 0
+  resample_frequency: 80  # Drive ticks, matching the full 10-to-90 frame window.
   speed_limit_random_prob: 0.0
   scripted_pedestrian_ratio: 0.0
