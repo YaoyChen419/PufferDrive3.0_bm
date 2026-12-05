@@ -7,9 +7,12 @@ env:
   num_policy_agents: 8
   non_sdc_controller: idm
   goal_source: gt_map
-  init_step: 10
+  init_step: 0
+  policy_selection_start_frame: 0
+  policy_selection_end_frame: 10
+  policy_min_path_distance_m: 15.0
   scenario_length: 90
-  dt: 0.0999944434
-  resample_frequency: 80  # Drive ticks, matching the full 10-to-90 frame window.
+  dt: 0.1
+  resample_frequency: 910  # Drive ticks between map-pool refreshes.
   speed_limit_random_prob: 0.0
   scripted_pedestrian_ratio: 0.0
