@@ -1,0 +1,13 @@
+# @package _global_
+defaults:
+  - multi_policy_train
+  - _self_
+env:
+  dt: 0.1
+  reward_conditioning: true
+  non_sdc_controller: replay
+policy:
+  action_type: continuous
+vec:
+  backend: Serial
+  num_envs: 1

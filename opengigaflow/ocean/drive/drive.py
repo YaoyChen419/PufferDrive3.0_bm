@@ -1,4 +1,6 @@
+import json
 import math
+from pathlib import Path
 import pickle
 import zlib
 import numpy as np
@@ -100,6 +102,7 @@ class Drive(opengigaflow.VecEnv):
         eval_training_render=False,
         init_mode="create_all_valid",
         control_mode="control_vehicles",
+        num_policy_agents=8,
         sdc_controller="policy",
         non_sdc_controller="policy",
         non_vehicle_controller="auto",
@@ -422,7 +425,33 @@ class Drive(opengigaflow.VecEnv):
         self.control_mode = {
             "control_vehicles": binding.CONTROL_MODE_VEHICLES,
             "control_sdc_only": binding.CONTROL_MODE_SDC_ONLY,
+            "multi_policy_train": binding.CONTROL_MODE_MULTI_POLICY_TRAIN,
+            "human_replay": binding.CONTROL_MODE_HUMAN_REPLAY,
         }[control_mode]
+
+        self.num_policy_agents = num_policy_agents
+        self.womd_scene_roles = None
+        if control_mode in ("multi_policy_train", "human_replay"):
+            if simulation_mode != "replay" or goal_source not in ("gt", "gt_map"):
+                raise ValueError("WOMD control modes require replay and gt or gt_map goals")
+            if type(num_policy_agents) is not int or num_policy_agents < 1:
+                raise ValueError("num_policy_agents must be a positive integer")
+            if control_mode == "human_replay" and not eval_mode:
+                raise ValueError("human_replay requires eval_mode")
+            self.womd_scene_roles = {}
+            for filename in self.map_files[:self.num_maps]:
+                binary = Path(filename)
+                prefix = "" if binary.name == "map.bin" else f"{binary.stem}."
+                meta = json.loads(binary.with_name(f"{prefix}vehicle_compatibility.json").read_text())
+                indices = json.loads(binary.with_name(f"{prefix}bin_index_mapping.json").read_text())["agents_by_index"]
+                native_idx, original_idx = meta["bin_sdc_index"], meta["original_sdc_index"]
+                matches = [row for row in meta["vehicles"] if row["is_sdc"]]
+                if (type(native_idx) is not int or type(original_idx) is not int or original_idx < 0
+                        or not 0 <= native_idx < len(indices) or len(matches) != 1
+                        or matches[0]["bin_index"] != native_idx or matches[0]["spiced_index"] != original_idx
+                        or int(indices[native_idx]) != matches[0]["track_id"]):
+                    raise ValueError(f"Invalid SDC mapping for {filename}")
+                self.womd_scene_roles[filename] = (meta["scenario_id"], original_idx, native_idx)
 
         controller_values = {
             "static": binding.CONTROLLER_STATIC,
@@ -472,6 +501,10 @@ class Drive(opengigaflow.VecEnv):
             control_mode=self.control_mode,
             replay_expert_agents=self.replay_expert_agents,
             simulation_mode=self.simulation_mode,
+            womd_scene_roles=self.womd_scene_roles,
+            num_policy_agents=self.num_policy_agents,
+            dt=self.dt,
+            scenario_length=self.scenario_length,
             init_step=self.init_step,
             goal_source=self.goal_source,
             goal_radius=self.goal_radius,
@@ -598,6 +631,8 @@ class Drive(opengigaflow.VecEnv):
             "pdm_horizon_s": self.pdm_horizon_s,
             "replay_expert_agents": self.replay_expert_agents,
             "simulation_mode": self.simulation_mode,
+            "womd_scene_roles": self.womd_scene_roles,
+            "num_policy_agents": self.num_policy_agents,
             "reward_conditioning": self.reward_conditioning,
             "reward_randomization": self.reward_randomization,
             "compute_eval_metrics": self.compute_eval_metrics,

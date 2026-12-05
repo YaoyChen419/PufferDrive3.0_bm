@@ -794,8 +794,12 @@ static void pdm_apply_brake_fallback(Drive *env, int agent_idx) {
     float distance_meters = speed_mps * env->dt;
     float previous_heading = agent->sim_heading;
     if (!idm_advance_along_route_lanes_limited(env, agent_idx, distance_meters, speed_mps, &previous_heading)) {
-        agent->sim_x += distance_meters * agent->cos_heading;
-        agent->sim_y += distance_meters * agent->sin_heading;
+        if (env->control_mode == CONTROL_MODE_MULTI_POLICY_TRAIN) {
+            speed_mps = 0.0f;
+        } else {
+            agent->sim_x += distance_meters * agent->cos_heading;
+            agent->sim_y += distance_meters * agent->sin_heading;
+        }
     }
     agent->steering_angle = 0.0f;
     pdm_set_motion(env, agent, speed_mps, previous_speed_mps, previous_heading);

@@ -44,6 +44,7 @@ import opengigaflow.utils
 import opengigaflow.vector
 import opengigaflow.pytorch
 from opengigaflow.pytorch import clean_policy_state_dict
+from opengigaflow.waymo_manifest import apply_waymo_manifest
 from opengigaflow.config_schema import (
     MAX_C_SEED,
     normalize_opengigaflow_config,
@@ -1862,6 +1863,8 @@ def resolve_fastdsac_settings(config, defaults):
         key = f"log_std_{name}"
         settings[field] = config[key] if config[f"{key}_by_action"] is None else config[f"{key}_by_action"]
     settings["policy_noise"] = config["policy_noise"]
+    if config.get("policy_noise_by_action") is not None:
+        settings["policy_noise_by_action"] = config["policy_noise_by_action"]
     for key, field in (("target_tau", "tau"), ("critic_lr", "critic_learning_rate"), ("alpha_lr", "alpha_lr")):
         if config[key] is not None:
             settings[field] = config[key]
@@ -1890,6 +1893,7 @@ def train_fastdsac(args, logger=None):
 
     args = normalize_opengigaflow_config(args, "FastDSAC training")
     validate_opengigaflow_config(args, "FastDSAC training")
+    apply_waymo_manifest(args)
     validate_opengigaflow_resources(args, "FastDSAC training")
     if int(os.environ.get("WORLD_SIZE", 1)) != 1:
         raise opengigaflow.APIUsageError("FastDSAC training currently supports one process")
@@ -1924,6 +1928,17 @@ def train_fastdsac(args, logger=None):
     saved_args = None
     if state is not None:
         model = state["model"]
+        saved_root = model["config"]
+        if saved_root.get("waymo_manifest") != args["waymo_manifest"] or (
+            args["waymo_manifest"] and (
+                saved_root["waymo_split"] != args["waymo_split"]
+                or saved_root["env"]["num_maps"] != args["env"]["num_maps"]
+                or saved_root["env"]["dt"] != args["env"]["dt"]
+                or saved_root["vec"]["num_envs"] != args["vec"]["num_envs"]
+            )
+        ):
+            raise opengigaflow.APIUsageError("FastDSAC resume requires the saved Waymo pool and vector layout")
+        require_native_fastdsac_checkpoint(model)
         saved_settings = model["fastdsac_args"]
         saved_args = BaseArgs.from_checkpoint(saved_settings, model=model)
         saved_config = model["config"]["fastdsac"]
@@ -2133,6 +2148,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     args = normalize_opengigaflow_config(args, "training")
     validate_opengigaflow_config(args, "training")
+    apply_waymo_manifest(args)
     if vecenv is None:
         validate_opengigaflow_resources(args, "training")
 
@@ -2757,7 +2773,15 @@ def _render_eval_failures(
     }
 
 
+def require_native_fastdsac_checkpoint(checkpoint):
+    mean_biases = [parameter for name, parameter in checkpoint["actor"].items()
+                   if ".fc_mu." in name and name.endswith(".bias")]
+    if mean_biases and mean_biases[-1].numel() != 2:
+        raise opengigaflow.APIUsageError("FastDSAC checkpoint must use native two-axis jerk")
+
+
 def load_env(args, seed=None, pin_workers=False):
+    apply_waymo_manifest(args)
     vec_kwargs = dict(args["vec"])
     if seed is not None:
         vec_kwargs["seed"] = seed
@@ -2775,6 +2799,7 @@ def load_policy(args, vecenv):
     if isinstance(checkpoint, dict) and "fastdsac_args" in checkpoint:
         from opengigaflow.fast_dsac import BaseArgs
 
+        require_native_fastdsac_checkpoint(checkpoint)
         learner_args = BaseArgs.from_checkpoint(checkpoint["fastdsac_args"], model=checkpoint)
         actor = drive_torch.build_fastdsac_actor(vecenv.driver_env, args["policy"], learner_args, device)
         return opengigaflow.pytorch.load_policy_weights(actor, checkpoint["actor"])

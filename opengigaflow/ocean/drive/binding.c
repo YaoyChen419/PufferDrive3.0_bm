@@ -1,6 +1,6 @@
-#include "drive.h"
-
 #include <Python.h>
+
+#include "drive.h"
 
 static PyObject *map_cache_preload_py(PyObject *self __attribute__((unused)), PyObject *args, PyObject *kwargs);
 static PyObject *map_cache_release_py(PyObject *self __attribute__((unused)), PyObject *args, PyObject *kwargs);
@@ -203,6 +203,24 @@ static void free_probe_env(Drive *env) {
     free(env);
 }
 
+static int unpack_womd_roles(PyObject *kwargs, Drive *env, const char *map_file) {
+    PyObject *metadata = PyDict_GetItemString(kwargs, "womd_scene_roles");
+    PyObject *entry = metadata && PyDict_Check(metadata) ? PyDict_GetItemString(metadata, map_file) : NULL;
+    const char *scenario_id;
+    if (!entry || !PyArg_ParseTuple(entry, "sii", &scenario_id, &env->womd_sdc_track_index, &env->womd_sdc_idx)) {
+        PyErr_Format(PyExc_ValueError, "Missing WOMD role metadata for %s", map_file);
+        return -1;
+    }
+    size_t scenario_len = strlen(scenario_id);
+    if (scenario_len == 0 || scenario_len >= sizeof(env->womd_scenario_id)) {
+        PyErr_Format(PyExc_ValueError, "Invalid WOMD scenario ID length for %s", map_file);
+        return -1;
+    }
+    memcpy(env->womd_scenario_id, scenario_id, scenario_len + 1);
+    env->num_policy_agents = unpack(kwargs, "num_policy_agents");
+    return PyErr_Occurred() ? -1 : 0;
+}
+
 static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
     PyObject *map_files = PyDict_GetItemString(kwargs, "map_files");
     if (!map_files || !PyList_Check(map_files)) {
@@ -360,7 +378,20 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
             Py_DECREF(map_ids);
             return NULL;
         }
-        if (init_grid_map(env) != 0) {
+        if (uses_womd_roles(env)) {
+            env->dt = (float) unpack(kwargs, "dt");
+            env->scenario_length = unpack(kwargs, "scenario_length");
+            if (unpack_womd_roles(kwargs, env, map_file) != 0 || !validate_womd_roles(env)) {
+                if (!PyErr_Occurred()) {
+                    PyErr_Format(PyExc_ValueError, "Invalid WOMD scenario %s", map_file);
+                }
+                free_probe_env(env);
+                Py_DECREF(agent_offsets);
+                Py_DECREF(map_ids);
+                return NULL;
+            }
+            env->num_controllable_agents = eval_mode ? 0 : num_agents - total_agent_count;
+        } else if (init_grid_map(env) != 0) {
             PyErr_Format(PyExc_RuntimeError, "Failed to build grid map for map: %s", map_file);
             free_probe_env(env);
             Py_DECREF(agent_offsets);
@@ -370,7 +401,13 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
 
         set_active_agents(env);
         int active_agent_count = env->active_agent_count;
+        bool womd = uses_womd_roles(env);
         free_probe_env(env);
+        if (womd && active_agent_count == 0) {
+            Py_DECREF(agent_offsets);
+            Py_DECREF(map_ids);
+            return PyErr_NoMemory();
+        }
 
         // Eval leaves a scene that would overflow the buffer to the next batch; training packs greedily.
         if (eval_mode && env_count > 0 && total_agent_count + active_agent_count > num_agents) {
@@ -680,6 +717,10 @@ static int my_init(Drive *env, PyObject *kwargs) {
     env->phantom_braking_duration = (int) ceilf((float) unpack(kwargs, "phantom_braking_duration_seconds") / env->dt);
 
     if (PyErr_Occurred()) {
+        return -1;
+    }
+    if (uses_womd_roles(env) && unpack_womd_roles(kwargs, env, env->map_name) != 0) {
+        c_close(env);
         return -1;
     }
     if (init(env) != 0) {

@@ -1,3 +1,5 @@
+waymo_manifest: null
+waymo_split: train
 load_model_path: null
 num_scenarios: 3
 wandb: false
@@ -97,6 +99,7 @@ env:
   stagger_first_episode: true
   # options: "control_vehicles", "control_sdc_only"
   control_mode: control_vehicles
+  num_policy_agents: 8
   # Controller used by agent 0, the canonical SDC/target. "idm" and "pdm" are rule-based and follow the agent's
   # lane route (gigaflow: goal_source route; replay: the route stored in the map file): IDM keeps to the lane
   # center behind its leader, PDM rolls out lateral offsets x target speeds and drives the best-scored one.
@@ -413,6 +416,7 @@ fastdsac:
   log_std_max: 0.0
   log_std_init: -2.0
   policy_noise: 0.001  # Mean-centered target action radius.
+  policy_noise_by_action: null  # Optional normalized radius per action axis.
   v_min: -250.0  # Lower bound of the Critic Q mean.
   v_max: 250.0  # Upper bound of the Critic Q mean.
   # Null uses the legacy settings unless a target UTD is supplied.

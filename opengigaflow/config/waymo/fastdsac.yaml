@@ -1,0 +1,13 @@
+# @package _global_
+defaults:
+  - native_jerk
+  - _self_
+fastdsac:
+  enabled: true
+  gamma: 0.999
+  num_steps: 3
+  batch_size: 32768
+  buffer_size: 128
+  actor_lr: 0.00003
+  utd: 4
+  use_per: true

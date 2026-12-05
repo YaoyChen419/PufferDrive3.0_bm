@@ -1,0 +1,15 @@
+# @package _global_
+env:
+  simulation_mode: replay
+  control_mode: multi_policy_train
+  map_dir: opengigaflow/resources/waymo_structured/28fe360951cf98d6/map.bin
+  num_maps: 1
+  num_policy_agents: 8
+  non_sdc_controller: idm
+  goal_source: gt_map
+  init_step: 10
+  scenario_length: 90
+  dt: 0.0999944434
+  resample_frequency: 0
+  speed_limit_random_prob: 0.0
+  scripted_pedestrian_ratio: 0.0

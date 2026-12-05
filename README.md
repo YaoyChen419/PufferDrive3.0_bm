@@ -423,3 +423,73 @@ make test-docker-smoke
 `make help` (or bare `make`) prints this list. Targets call `.venv/bin/python`
 directly, so no venv activation is needed. If your interpreter lives elsewhere
 (conda, a cluster venv), override it: `make PYTHON=/path/to/python test`.
+
+## Waymo 原生 jerk 训练
+
+准备标准 91 帧 Waymo Open Motion Dataset 的原始 TFRecord 分片。可以传入单个分片、多个分片或一个目录。转换器筛选近似二维场景，生成原生 BIN、车辆身份与索引文件。发布阶段用原生 Drive 逐图初始化，只将匹配 0.1 秒步长并通过初始化检查的地图加入训练清单。PPO 和 FastDSAC 使用同一清单、824 维观测和二维连续 jerk。
+
+### 安装
+
+在仓库根目录运行。转换使用独立 Python 环境。`SPICED_ROOT` 指向已检出的 SPICED 数据工具仓库（验证版本 `fd77c8859492c9e94141734800ae9bd7d66f5144`），需要包含 `tools/waymo_task_clustering`、其随附 Proto 和 ScenarioMax。`PY123D_ROOT` 指向 py123d 0.7.0 源码（验证版本 `2a75cb6`）。这两个源码目录仅在转换时使用。SPICED 的已验证版本可以从对应仓库的 `fastdsac-idm` 分支取得。清华镜像返回 403 时，将转换依赖命令的 `--default-index` 改为 `https://pypi.org/simple`。
+
+~~~bash
+export SPICED_ROOT=/path/to/spiced
+export PY123D_ROOT=/path/to/py123d
+uv venv --python 3.11 .venv-convert
+uv pip install --python .venv-convert/bin/python \
+  --default-index https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
+  -r data_utils/waymo-converter-requirements.txt
+
+# 先激活服务器已有 CUDA Torch 的训练环境。
+export TRAIN_PY="$(command -v python)"
+"$TRAIN_PY" -c 'import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available()'
+uv pip install --python "$TRAIN_PY" --no-build-isolation -e '.[swanlab]' ninja
+uv pip install --python "$TRAIN_PY" 'pyvers>=0.1,<0.2' cloudpickle packaging importlib-metadata orjson
+uv pip install --python "$TRAIN_PY" --no-deps 'tensordict==0.10.0'
+uv pip check --python "$TRAIN_PY"
+"$TRAIN_PY" setup.py build_ext --inplace --force
+~~~
+
+### 一次执行转换、发布、校验和训练
+
+将 `WOMD_INPUT` 指向原始训练分片或其所在目录，`DATASET` 指向转换输出目录。`ALGORITHM` 选择 `ppo` 或 `fastdsac`。设置自己的训练步数。已有发布清单时，同一命令会直接校验清单并启动所选算法。切换输入分片或筛选规则时，请使用新的输出目录。
+
+~~~bash
+export WOMD_INPUT=/data/womd/training
+export DATASET=/data/opengigaflow/waymo-native
+export ALGORITHM=fastdsac
+export STEPS=100000000
+
+(
+  set -euo pipefail
+  case "$ALGORITHM" in
+    ppo) preset=native_jerk ;;
+    fastdsac) preset=fastdsac ;;
+    *) echo "ALGORITHM must be ppo or fastdsac" >&2; exit 2 ;;
+  esac
+  export OMP_NUM_THREADS=1
+  manifest="$DATASET/published/manifest.json"
+  if [ ! -f "$manifest" ]; then
+    PYTHONPATH="$PWD:$PY123D_ROOT/src" .venv-convert/bin/python -m data_utils.waymo_batch convert \
+      "$WOMD_INPUT" --split train --output "$DATASET" --spiced-root "$SPICED_ROOT"
+    "$TRAIN_PY" -m data_utils.waymo_batch publish --output "$DATASET"
+  fi
+  "$TRAIN_PY" -m data_utils.waymo_batch check "$manifest"
+  tag=$(date +%Y%m%d-%H%M%S)
+  run="$ALGORITHM-waymo-jerk-$STEPS-$tag"
+  SWANLAB_LOGDIR="$PWD/experiments/$run/swanlab" \
+    "$TRAIN_PY" -m opengigaflow.rl train "+waymo=$preset" \
+      "waymo_manifest=$manifest" waymo_split=train "train.total_timesteps=$STEPS" \
+      "train.data_dir=experiments/$run" "run_name=$run" swanlab=true swanlab_project=opengigaflow
+)
+~~~
+
+Waymo 预设使用 `Serial` 和 1 个环境便于首次启动。正式开卡时，在训练命令末尾按机器容量覆盖 `vec.backend`、`vec.num_envs`。PPO 单卡可先用 `train.minibatch_size=32768 train.max_minibatch_size=16384` 避开根配置的多卡批量。FastDSAC 预设的 Critic 批量为 `32768`。可用 `'fastdsac.policy_noise_by_action=[0.001,0.002]'` 分别配置纵向和横向目标动作截断半径。默认仍用 `fastdsac.policy_noise` 的标量半径。
+
+要指定划分，可创建输入清单，路径相对于该文件所在目录。然后把转换命令中的 `"$WOMD_INPUT" --split train` 换成 `--dataset-manifest /path/to/input.json`。各划分的 Scenario ID 必须互斥。
+
+~~~json
+{"train":["raw/train"],"validation":["raw/validation"],"test":["raw/test"]}
+~~~
+
+转换中断后可以用相同输入与输出目录重新执行。转换失败和跨划分重复会在 `conversion_manifest.json` 中记录，并阻止发布。发布后请保留整个 `DATASET` 目录，`published/` 通过相对链接引用转换后的 BIN 和车辆身份文件。

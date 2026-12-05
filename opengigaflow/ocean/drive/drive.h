@@ -195,6 +195,10 @@ struct Drive {
     unsigned char *lane_limit_resolved; // scratch for junction-lane inheritance
     int init_mode;
     int control_mode;
+    int num_policy_agents;
+    int womd_sdc_idx;
+    int womd_sdc_track_index;
+    char womd_scenario_id[17];
     int collision_behavior;
     int offroad_behavior;
     int traffic_light_behavior;
@@ -1041,10 +1045,20 @@ static int find_goal_lane(
     return best_lane_idx;
 }
 
+static bool uses_womd_roles(const Drive *env) {
+    return env->control_mode == CONTROL_MODE_MULTI_POLICY_TRAIN || env->control_mode == CONTROL_MODE_HUMAN_REPLAY;
+}
+
 static void generate_new_goals_from_log(Drive *env, Agent *agent) {
     // GT: logged points without a lane; GT_MAP: snapped onto a co-directional lane, hiding the expert's exact pose
     int start = env->init_step > 0 ? env->init_step : 0;
-    int remaining = agent->trajectory_size - 1 - start;
+    int last = agent->trajectory_size - 1;
+    if (uses_womd_roles(env)) {
+        while (last > start && agent->log_valid[last] != 1) {
+            last--;
+        }
+    }
+    int remaining = last - start;
     if (remaining < 1) {
         remaining = 1;
     }
@@ -1053,6 +1067,11 @@ static void generate_new_goals_from_log(Drive *env, Agent *agent) {
         int t = start + (g + 1) * remaining / num_wp;
         if (t >= agent->trajectory_size) {
             t = agent->trajectory_size - 1;
+        }
+        if (uses_womd_roles(env)) {
+            while (t > start && agent->log_valid[t] != 1) {
+                t--;
+            }
         }
         float goal_x = agent->log_trajectory_x[t];
         float goal_y = agent->log_trajectory_y[t];
@@ -3083,7 +3102,7 @@ static void set_start_position(Drive *env) {
                 continue;
             }
 
-            if (is_active) {
+            if (is_active || (uses_womd_roles(env) && agent->controller != CONTROLLER_STATIC)) {
                 agent->sim_vx = agent->log_velocity_x[step];
                 agent->sim_vy = agent->log_velocity_y[step];
                 update_agent_speed(agent);
@@ -3150,11 +3169,20 @@ static int resolve_agent_controller(Drive *env, int agent_idx, int is_active, in
     return requested_controller;
 }
 
+#include "womd_roles.h"
+
 void set_active_agents(Drive *env) {
     env->active_agent_count = 0;
     env->static_agent_count = 0;
     env->expert_static_agent_count = 0;
     env->num_agents = 0;
+
+    if (uses_womd_roles(env)) {
+        if (!set_womd_roles(env)) {
+            fprintf(stderr, "Unable to allocate WOMD roles for %s\n", env->scenario_id);
+        }
+        return;
+    }
 
     if (env->simulation_mode == SIMULATION_MODE_GIGAFLOW) {
         int num_agents_to_create = env->num_controllable_agents;
@@ -3320,7 +3348,7 @@ void set_active_agents(Drive *env) {
 }
 
 void move_expert(Drive *env, int agent_idx) {
-    bool is_log_replay = (env->control_mode == CONTROL_MODE_SDC_ONLY);
+    bool is_log_replay = env->control_mode == CONTROL_MODE_SDC_ONLY || uses_womd_roles(env);
 
     Agent *agent = &env->agents[agent_idx];
     int t = env->timestep;
@@ -3402,6 +3430,9 @@ int init(Drive *env) {
         fprintf(stderr, "[ERROR] -> Failed to load map binary: %s\n", env->map_name);
         return -1;
     }
+    if (uses_womd_roles(env) && !validate_womd_roles(env)) {
+        return -1;
+    }
     struct SharedMapData *shared = env->use_map_cache ? map_cache_lookup(env) : NULL;
     if (shared != NULL) {
         // cache hit: keep the per-env agents and traffic controls, borrow the shared geometry
@@ -3479,8 +3510,13 @@ int init(Drive *env) {
         generate_traffic_light_states(env);
     }
     set_active_agents(env);
+    if (uses_womd_roles(env)) {
+        if (env->active_agent_count != env->num_controllable_agents) {
+            return -1;
+        }
+    }
     env->logs_capacity = env->active_agent_count;
-    if (env->simulation_mode == SIMULATION_MODE_REPLAY) {
+    if (env->simulation_mode == SIMULATION_MODE_REPLAY && !uses_womd_roles(env)) {
         remove_bad_trajectories(env);
     }
     set_start_position(env);
@@ -5008,7 +5044,7 @@ void c_reset(Drive *env) {
             env->episode_end_timestep -= rng_below(&env->rng_state, offset_range + 1);
         }
     }
-    if (env->timestep == 0) {
+    if (env->timestep == 0 && !uses_womd_roles(env)) {
         for (int i = 0; i < env->num_total_agents; i++) {
             copy_pose_to_prev(&env->agents[i]);
         }
@@ -5111,6 +5147,17 @@ void c_step(Drive *env) {
 
     for (int i = 0; i < env->expert_static_agent_count; i++) {
         move_expert(env, env->expert_static_agent_indices[i]);
+    }
+    if (env->control_mode == CONTROL_MODE_MULTI_POLICY_TRAIN) {
+        for (int i = 0; i < env->static_agent_count; i++) {
+            int agent_idx = env->static_agent_indices[i];
+            int controller = env->agents[agent_idx].controller;
+            if (controller == CONTROLLER_IDM) {
+                move_idm(env, agent_idx);
+            } else if (controller == CONTROLLER_PDM) {
+                move_pdm(env, agent_idx);
+            }
+        }
     }
     move_scripted_pedestrians(env);
     for (int i = 0; i < env->active_agent_count; i++) {

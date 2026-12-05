@@ -36,7 +36,8 @@ class GaussDistribution:
         return action, log_prob
 
     def rsample_target(self, clip):
-        clip = torch.tensor([clip], dtype=torch.float32).to(self.device)
+        if not isinstance(clip, torch.Tensor):
+            clip = torch.as_tensor(clip, device=self.device, dtype=torch.float32)
         action = self.gauss_distribution.rsample()
         action_limited = self.mean + clip * torch.tanh(action - self.mean)
         log_prob = self.gauss_distribution.log_prob(action) + (
@@ -295,7 +296,7 @@ class Actor(nn.Module):
 
 class FastDSACActor(Protocol):
     def __call__(
-        self, observations: torch.Tensor, *, clip: float | None = None,
+        self, observations: torch.Tensor, *, clip: float | torch.Tensor | None = None,
         saturation: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
@@ -392,6 +393,7 @@ class BaseArgs:
 
     # Mean-centered truncation radius used by FastDSAC
     policy_noise: float = 0.001
+    policy_noise_by_action: list[float] | None = None
 
     use_nact: bool = True
     target_entropy: float | None = None
@@ -1258,6 +1260,8 @@ def build_fastdsac(
         eta_min=torch.tensor(alpha_learning_rate_end, device=device),
     )
     policy_noise = args.policy_noise
+    if args.policy_noise_by_action is not None:
+        policy_noise = torch.as_tensor(args.policy_noise_by_action, device=device, dtype=torch.float32)
     one_step_discount = torch.as_tensor(args.gamma, device=device, dtype=torch.float32)
 
     def q_evaluate(mean, std):

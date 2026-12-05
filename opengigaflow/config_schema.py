@@ -100,6 +100,8 @@ class InfractionBehavior(Enum):
 class ControlMode(Enum):
     control_vehicles = 0
     control_sdc_only = 1
+    multi_policy_train = 2
+    human_replay = 3
 
 
 class Controller(Enum):
@@ -219,6 +221,7 @@ class DriveEnvConfig:
     init_step_min_horizon: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
     stagger_first_episode: bool = MISSING
     control_mode: ControlMode = MISSING
+    num_policy_agents: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
     sdc_controller: Controller = MISSING
     non_sdc_controller: Controller = MISSING
     non_vehicle_controller: NonVehicleController = MISSING
@@ -454,6 +457,7 @@ class FastDSACConfig:
     log_std_max: float = 0.0
     log_std_init: float = -2.0
     policy_noise: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.001)
+    policy_noise_by_action: list[float] | None = None
     v_min: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=-250.0)
     v_max: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=250.0)
     utd: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
@@ -526,6 +530,8 @@ class OpenGigaFlowConfig:
     swanlab_project: str = _constrained_field(NONEMPTY_STRING_CONSTRAINT, default="opengigaflow")
     swanlab_group: str = _constrained_field(NONEMPTY_STRING_CONSTRAINT, default="debug")
 
+    waymo_manifest: str | None = None
+    waymo_split: str = "train"
     fastdsac: FastDSACConfig = field(default_factory=FastDSACConfig)
 
     # Absent from the YAML; normalization materializes these defaults.
@@ -623,7 +629,7 @@ def _validate_cross_field_constraints(config, context):
         _raise_config_error(context, "env.eval_training_render", "requires env.eval_mode")
     if env["eval_training_render"] and env["simulation_mode"] != "gigaflow":
         _raise_config_error(context, "env.eval_training_render", "is only supported in gigaflow mode")
-    single_agent_replay = env["simulation_mode"] == "replay" and env["control_mode"] == "control_sdc_only"
+    single_agent_replay = env["simulation_mode"] == "replay" and env["control_mode"] in ("control_sdc_only", "human_replay")
     if env.get("eval_mode") and not single_agent_replay and env["num_agents"] < env["max_agents_per_env"]:
         _raise_config_error(context, "env.num_agents", "must be at least env.max_agents_per_env during evaluation")
 
@@ -725,6 +731,8 @@ def _validate_cross_field_constraints(config, context):
 
 def validate_opengigaflow_config(config, context) -> None:
     _validate_field_constraints(config, OpenGigaFlowConfig, context)
+    if config["waymo_split"] not in ("train", "validation", "test"):
+        _raise_config_error(context, "waymo_split", "expected train, validation or test")
     fastdsac = config.get("fastdsac", {})
     if fastdsac.get("enabled"):
         for name in ("actor_hidden_dim", "critic_hidden_dim"):
@@ -751,13 +759,25 @@ def validate_opengigaflow_config(config, context) -> None:
                 value = fastdsac[key]
                 if value is not None and (value < 0 or (name.startswith("beta") and value >= 1)):
                     _raise_config_error(context, f"fastdsac.{key}", "must be in [0, 1)" if name.startswith("beta") else "must be nonnegative")
+        axes = ("longitudinal", "lateral")
+        radii = fastdsac["policy_noise_by_action"]
+        if radii is not None and (len(radii) != len(axes) or any(
+            not math.isfinite(radius) or not 0 < radius <= 1 for radius in radii
+        )):
+            _raise_config_error(
+                context, "fastdsac.policy_noise_by_action",
+                f"requires {len(axes)} radii in (0, 1] ({', '.join(axes)})",
+            )
         limits = []
         for name in ("min", "max", "init"):
             field_name = f"log_std_{name}"
             per_action = fastdsac[f"{field_name}_by_action"]
-            if per_action is not None and len(per_action) != 2:
-                _raise_config_error(context, f"fastdsac.{field_name}_by_action", "requires two values (longitudinal, lateral)")
-            limits.append(per_action if per_action is not None else [fastdsac[field_name]] * 2)
+            if per_action is not None and len(per_action) != len(axes):
+                _raise_config_error(
+                    context, f"fastdsac.{field_name}_by_action",
+                    f"requires {len(axes)} values ({', '.join(axes)})",
+                )
+            limits.append(per_action if per_action is not None else [fastdsac[field_name]] * len(axes))
         for low, high, init in zip(*limits):
             if not (all(math.isfinite(v) for v in (low, high, init)) and low < high and low <= init <= high):
                 _raise_config_error(context, "fastdsac.log_std_init", "each finite range must contain its initial value")
@@ -884,7 +904,7 @@ def normalize_opengigaflow_benchmarks(environment_config, benchmarks, context):
         _validate_value_constraint(num_maps, POSITIVE_INT_CONSTRAINT, context, f"{benchmark_path}.env.num_maps")
 
         max_agents_per_env = benchmark_environment.get("max_agents_per_env")
-        single_agent_replay = simulation_mode == "replay" and control_mode == "control_sdc_only"
+        single_agent_replay = simulation_mode == "replay" and control_mode in ("control_sdc_only", "human_replay")
         if max_agents_per_env is None and not single_agent_replay and not eval_training_render:
             _raise_config_error(context, f"{benchmark_path}.env.max_agents_per_env", "must be a positive integer")
         if max_agents_per_env is not None:

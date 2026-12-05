@@ -57,6 +57,9 @@
 // Which initialized agents the policy controls
 #define CONTROL_MODE_VEHICLES 0
 #define CONTROL_MODE_SDC_ONLY 1
+#define CONTROL_MODE_MULTI_POLICY_TRAIN 2
+#define CONTROL_MODE_HUMAN_REPLAY 3
+#define WOMD_MIN_POLICY_GOAL_DISTANCE_M 2.0f
 
 // Per-agent controller
 #define CONTROLLER_STATIC 0

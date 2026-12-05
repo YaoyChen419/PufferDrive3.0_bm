@@ -643,6 +643,9 @@ static int idm_set_pose_on_lane_segment(
 }
 
 static int idm_refresh_route_at_lane_end(Drive *env, int agent_idx, int lane_idx) {
+    if (env->control_mode == CONTROL_MODE_MULTI_POLICY_TRAIN) {
+        return 0;
+    }
     Agent *agent = &env->agents[agent_idx];
     if (lane_idx == -1) {
         lane_idx = agent->current_lane_idx;
