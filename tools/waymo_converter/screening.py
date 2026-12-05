@@ -92,7 +92,7 @@ def screen(proto, settings):
     if _stacked_road_edges(edge_points):
         return row, "stacked_road_edge"
     # Record elevation span for diagnosis; it is not a rejection rule by itself.
-    row.update(road_edge_z_span_m=float(np.ptp(edge_z)), road_edge_filter_passed=True)
+    row.update(road_edge_z_span_m=float(np.ptp(edge_z)), road_edge_data_valid=True)
     layer_gap = maximum_crossing_layer_gap(proto)
     row["max_crossing_lane_layer_gap_m"] = layer_gap
     if layer_gap is None or layer_gap > settings["max_crossing_layer_gap_m"]:
