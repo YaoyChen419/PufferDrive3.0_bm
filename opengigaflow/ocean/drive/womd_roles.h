@@ -10,7 +10,7 @@ static bool validate_womd_roles(const Drive *env) {
         || env->policy_selection_start_frame < 0
         || env->policy_selection_end_frame < env->policy_selection_start_frame
         || env->policy_selection_end_frame >= env->scenario_length
-        || !isfinite(env->policy_min_path_distance_m) || env->policy_min_path_distance_m < 0.0f
+        || !isfinite(env->policy_min_goal_distance_m) || env->policy_min_goal_distance_m < 0.0f
         || !isfinite(env->log_dt) || env->log_dt <= 0 || !isfinite(env->dt) || env->dt <= 0
         || fabsf(env->log_dt - env->dt) > 0.0001f
         || (env->goal_source != GOAL_SOURCE_GT && env->goal_source != GOAL_SOURCE_GT_MAP)) {
@@ -77,13 +77,13 @@ static bool set_womd_roles(Drive *env) {
     env->static_agent_indices = malloc(count * sizeof(int));
     env->expert_static_agent_indices = malloc(count * sizeof(int));
     bool *selected = calloc(count, sizeof(bool));
-    float *path_distance = calloc(count, sizeof(float));
+    float *goal_distance = calloc(count, sizeof(float));
     bool *eligible = calloc(count, sizeof(bool));
 
     if (!env->active_agent_indices || !env->static_agent_indices || !env->expert_static_agent_indices
-        || !selected || !path_distance || !eligible) {
+        || !selected || !goal_distance || !eligible) {
         free(selected);
-        free(path_distance);
+        free(goal_distance);
         free(eligible);
         return false;
     }
@@ -97,14 +97,14 @@ static bool set_womd_roles(Drive *env) {
             if (i == sdc) {
                 continue;
             }
-            path_distance[i] = womd_policy_goal_distance(
+            goal_distance[i] = womd_policy_goal_distance(
                 &env->agents[i],
                 env->policy_selection_start_frame,
                 env->policy_selection_end_frame,
                 &eligible[i]
             );
         }
-        // First select vehicles meeting the configured path-distance target, then fill by longest distance.
+        // First select vehicles meeting the configured goal-displacement target, then fill by longest distance.
         for (int pass = 0; pass < 2 && env->active_agent_count < limit; pass++) {
             while (env->active_agent_count < limit) {
                 int best = -1;
@@ -112,12 +112,12 @@ static bool set_womd_roles(Drive *env) {
                     if (selected[i] || !eligible[i]) {
                         continue;
                     }
-                    bool meets_target = path_distance[i] >= env->policy_min_path_distance_m;
+                    bool meets_target = goal_distance[i] >= env->policy_min_goal_distance_m;
                     if ((pass == 0) != meets_target) {
                         continue;
                     }
-                    if (best < 0 || path_distance[i] > path_distance[best]
-                        || (path_distance[i] == path_distance[best] && i < best)) {
+                    if (best < 0 || goal_distance[i] > goal_distance[best]
+                        || (goal_distance[i] == goal_distance[best] && i < best)) {
                         best = i;
                     }
                 }
@@ -163,7 +163,7 @@ static bool set_womd_roles(Drive *env) {
     }
     env->num_agents = env->active_agent_count + env->static_agent_count;
     free(selected);
-    free(path_distance);
+    free(goal_distance);
     free(eligible);
     return true;
 }
