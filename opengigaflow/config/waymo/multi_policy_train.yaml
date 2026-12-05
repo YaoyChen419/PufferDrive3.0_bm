@@ -10,7 +10,7 @@ env:
   init_step: 0
   policy_selection_start_frame: 0
   policy_selection_end_frame: 10
-  policy_min_path_distance_m: 15.0
+  policy_min_goal_distance_m: 15.0
   scenario_length: 90
   dt: 0.1
   resample_frequency: 910  # Drive ticks between map-pool refreshes.
