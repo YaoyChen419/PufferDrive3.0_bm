@@ -426,88 +426,76 @@ directly, so no venv activation is needed. If your interpreter lives elsewhere
 
 ## Waymo 原生 jerk 训练
 
-准备标准 91 帧 Waymo Open Motion Dataset 的原始 TFRecord 分片。可以传入单个分片、多个分片或一个目录。转换器筛选近似二维场景，生成包含车辆身份的原生 BIN。发布阶段用原生 Drive 逐图初始化，只将匹配 0.1 秒步长并通过初始化检查的地图加入训练清单。PPO 和 FastDSAC 使用同一清单、824 维观测和二维连续 jerk。
+输入为标准 91 帧 WOMD TFRecord。发布目录为 `opengigaflow/resources/waymo/<split>/`，每个场景一个自包含 BIN。以下命令均在仓库根目录执行。
 
-### 安装
+### 1．安装
 
-在仓库根目录运行。转换使用独立 Python 环境。`SPICED_ROOT` 指向已检出的 SPICED 数据工具仓库（验证版本 `fd77c8859492c9e94141734800ae9bd7d66f5144`），需要包含 `tools/waymo_task_clustering`、其随附 Proto 和 ScenarioMax。`PY123D_ROOT` 指向 py123d 0.7.0 源码（验证版本 `2a75cb6`）。这两个源码目录仅在转换时使用。SPICED 的已验证版本可以从对应仓库的 `fastdsac-idm` 分支取得。清华镜像返回 403 时，将转换依赖命令的 `--default-index` 改为 `https://pypi.org/simple`。
+在本机和 AutoDL 分别激活 OpenGigaFlow 环境，按仓库的安装步骤安装并编译。AutoDL 使用镜像中已安装的 CUDA Torch。需要 SwanLab 或 FastDSAC 时，按下列方式安装依赖，保留已有 Torch：
 
 ~~~bash
-export SPICED_ROOT=/path/to/spiced
-export PY123D_ROOT=/path/to/py123d
+uv pip install --no-build-isolation -e '.[swanlab]' ninja
+uv pip install 'pyvers>=0.1,<0.2' cloudpickle packaging importlib-metadata orjson
+uv pip install --no-deps 'tensordict==0.10.0'
+uv pip check
+python setup.py build_ext --inplace --force
+~~~
+
+### 2．本地转换、校验和打包
+
+`SPICED_ROOT` 使用 `fastdsac-idm` 分支的 `fd77c8859492c9e94141734800ae9bd7d66f5144`。`PY123D_ROOT` 使用 py123d 0.7.0（`2a75cb6`）。先将示例路径换成本机实际路径。
+
+~~~bash
+SPICED_ROOT=/path/to/spiced
+PY123D_ROOT=/path/to/py123d
+WOMD_INPUT=/data/womd/training
+WAYMO_WORK=/data/opengigaflow/waymo-work-v2
+
 uv venv --python 3.11 .venv-convert
 uv pip install --python .venv-convert/bin/python \
-  --default-index https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
-  -r data_utils/waymo-converter-requirements.txt
-
-# 激活 OpenGigaFlow 环境。服务器训练请选择带 CUDA 的 Torch。
-export TRAIN_PY="$(command -v python)"
-"$TRAIN_PY" -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())'
-uv pip install --python "$TRAIN_PY" --no-build-isolation -e '.[swanlab]' ninja
-uv pip install --python "$TRAIN_PY" 'pyvers>=0.1,<0.2' cloudpickle packaging importlib-metadata orjson
-uv pip install --python "$TRAIN_PY" --no-deps 'tensordict==0.10.0'
-uv pip check --python "$TRAIN_PY"
-"$TRAIN_PY" setup.py build_ext --inplace --force
-~~~
-
-### 本地转换与打包
-
-输入可以是单个训练分片、多个分片或目录。用独立的工作目录保存转换日志和可选审计数据。发布会用本机编译好的原生 Drive 检查每张地图的起点和 824 维观测，再把合格地图复制为实际 BIN 文件。
-
-~~~bash
-export WOMD_INPUT=/data/womd/training
-export WAYMO_WORK=/data/opengigaflow/waymo-work-v2
-export OMP_NUM_THREADS=1
+    --default-index https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
+    -r data_utils/waymo-converter-requirements.txt
 
 PYTHONPATH="$PWD:$PY123D_ROOT/src" .venv-convert/bin/python -m data_utils.waymo_batch convert \
-  "$WOMD_INPUT" --split train --output "$WAYMO_WORK" --spiced-root "$SPICED_ROOT"
-"$TRAIN_PY" -m data_utils.waymo_batch publish --output "$WAYMO_WORK"
-"$TRAIN_PY" -m data_utils.waymo_batch check opengigaflow/resources/waymo
-(cd opengigaflow/resources && tar -czf /tmp/waymo-bins.tar.gz waymo/*/)
+    "$WOMD_INPUT" --split train --output "$WAYMO_WORK" --spiced-root "$SPICED_ROOT"
+python -m data_utils.waymo_batch publish --output "$WAYMO_WORK"
+python -m data_utils.waymo_batch check opengigaflow/resources/waymo
+tar -czf /tmp/waymo-bins.tar.gz -C opengigaflow/resources waymo/train
 ~~~
 
-包含训练和验证划分时，把转换命令中的 `"$WOMD_INPUT" --split train` 换成 `--dataset-manifest /path/to/input.json`。路径相对于输入清单所在目录，各划分的 Scenario ID 必须互斥。
+同时转换多个划分时，将 `"$WOMD_INPUT" --split train` 换为 `--dataset-manifest /path/to/input.json`，例如 `{"train":["raw/train"],"validation":["raw/validation"]}`。打包时在 `waymo/train` 后追加需要上传的划分目录。转换可用相同输入和工作目录续跑，发布会校验原生起点和跨划分重复。清华镜像返回 403 时可改用 `https://pypi.org/simple`。
 
-~~~json
-{"train":["raw/train"],"validation":["raw/validation"],"test":["raw/test"]}
-~~~
+### 3．AutoDL 解包、校验和训练
 
-转换中断后，用相同输入和工作目录重跑。转换失败或划分之间出现重复场景时，发布会停止，原因记录在工作目录的 `conversion_manifest.json`。`publish --destination <目录>` 可以指定新的输出位置。默认输出在 `opengigaflow/resources/waymo/<split>/<scenario_id>.bin`，与 CARLA 地图目录同级。已有目标目录请选新的发布路径。
-
-### 上传、校验与训练
-
-把 `waymo-bins.tar.gz` 上传到 AutoDL。在仓库根目录解包到 `opengigaflow/resources`。该包只包含各划分的 BIN，训练端只需安装 OpenGigaFlow 训练环境并重新编译原生扩展。
+上传 `waymo-bins.tar.gz`，在已激活的环境中执行：
 
 ~~~bash
 tar -xzf /path/to/waymo-bins.tar.gz -C opengigaflow/resources
-"$TRAIN_PY" -m data_utils.waymo_batch check opengigaflow/resources/waymo
-
-export OMP_NUM_THREADS=1
-export STEPS=100000000
-map_dir="$PWD/opengigaflow/resources/waymo/train"
-num_maps=$(find "$map_dir" -maxdepth 1 -type f -name '*.bin' -printf '.' | wc -c)
-tag=$(date +%Y%m%d-%H%M%S)
-common=("env.map_dir=$map_dir" "env.num_maps=$num_maps" "train.total_timesteps=$STEPS"
-        swanlab=true swanlab_project=opengigaflow)
-
-run="ppo-waymo-jerk-$STEPS-$tag"
-SWANLAB_LOGDIR="$PWD/experiments/$run/swanlab" \
-  "$TRAIN_PY" -m opengigaflow.rl train +waymo=native_jerk "${common[@]}" \
-  "run_name=$run" "train.data_dir=experiments/$run"
-
-run="fastdsac-waymo-jerk-$STEPS-$tag"
-SWANLAB_LOGDIR="$PWD/experiments/$run/swanlab" \
-  "$TRAIN_PY" -m opengigaflow.rl train +waymo=fastdsac "${common[@]}" \
-  "run_name=$run" "train.data_dir=experiments/$run"
+python -m data_utils.waymo_batch check opengigaflow/resources/waymo
+MAP_DIR=opengigaflow/resources/waymo/train
+NUM_MAPS=$(find "$MAP_DIR" -maxdepth 1 -type f -name '*.bin' -printf . | wc -c)
 ~~~
 
-两条训练命令任选其一。发布目录下的 `manifest.json` 可保留在本地记录数据集，也可通过 `waymo_manifest=/path/to/manifest.json waymo_split=train` 指定划分。直接使用 BIN 目录时只传 `env.map_dir` 和 `env.num_maps`。加载读取 BIN 内的 Scenario ID，移动目录或重命名 BIN 后仍可直接训练。
+任选以下一条启动。示例预算为 100M 步，启动新实验时用新的 `RUN`。训练读取 BIN 目录，`manifest.json` 可留在本地记录划分。
 
-PPO 用 `+waymo=native_jerk`，FastDSAC 用 `+waymo=fastdsac`。两者共用原生并行默认值。`vec.backend=Multiprocessing`，`vec.num_envs=128`，`vec.num_workers=auto` 解析为 128，`vec.batch_size=auto` 解析为每批收发 64 个 worker。每个 worker 运行一个 Drive 容器，`env.num_agents=1024` 是每个容器的总策略槽位。Drive 可在一个容器内放入多个场景，Waymo 默认每个场景最多分配 8 个策略槽。单进程默认合计 131072 个槽位，需按机器 CPU、内存和显存容量决定是否通过 CLI 降低并发。两种算法使用同一组 `vec.*` 和 `env.*` 覆盖。Multiprocessing 要求 worker 数等于环境容器数，收发批量要整除容器数。FastDSAC 仍使用 Critic 批量 32768，按每条有效新增转移分配 4 次回放抽样额度，即每轮增加 `4 × 有效新增转移数 / 32768` 个 Critic 更新额度。
+**PPO**
 
-两个正式预设均每 80 个 Drive tick 重建一批地图。91 帧日志的索引为 0–90，从 `init_step=10` 到 `scenario_length=90` 最多执行 80 个物理步。首回合错峰和提前结束会缩短单回合。Drive 的计数包含 C 端自动 Reset 包，换图后的新批次 Reset 包单独返回。场景可重复抽到。通过 `env.resample_frequency=<tick数>` 可覆盖周期。
+~~~bash
+RUN="ppo-waymo-jerk-100m-$(date +%Y%m%d-%H%M%S)"
+OMP_NUM_THREADS=1 SWANLAB_LOGDIR="$PWD/swanlog/$RUN" opengigaflow train +waymo=native_jerk \
+    env.map_dir="$MAP_DIR" env.num_maps="$NUM_MAPS" train.total_timesteps=100000000 \
+    train.data_dir="experiments/$RUN" run_name="$RUN" swanlab=true swanlab_project=opengigaflow
+~~~
 
-轻量启动时，在任一正式命令后显式追加 `+waymo_profile=smoke`。该配置使用 Serial、1 个 Drive 容器、8 个策略槽和 8 tick 换图，PPO rollout 长度为 16，minibatch 为 128。只做 FastDSAC 短测时，可再显式覆盖 `fastdsac.batch_size` 和 `fastdsac.learning_starts`。
+**FastDSAC**
+
+~~~bash
+RUN="fastdsac-waymo-jerk-100m-$(date +%Y%m%d-%H%M%S)"
+OMP_NUM_THREADS=1 SWANLAB_LOGDIR="$PWD/swanlog/$RUN" opengigaflow train +waymo=fastdsac \
+    env.map_dir="$MAP_DIR" env.num_maps="$NUM_MAPS" train.total_timesteps=100000000 \
+    train.data_dir="experiments/$RUN" run_name="$RUN" swanlab=true swanlab_project=opengigaflow
+~~~
+
+两套预设共用原生并行默认值（128 worker，每批 64 个）和 80 tick 换图周期。单卡按容量覆盖 `vec.num_envs`，PPO 还可按需覆盖 `train.minibatch_size` 和 `train.max_minibatch_size`。FastDSAC 正式 Critic batch 为 `32768`，UTD 为 `4`。短测可追加 `+waymo_profile=smoke`，并显式传入小步数预算；FastDSAC 短测可同时覆盖 `fastdsac.batch_size` 和 `fastdsac.learning_starts`。
 
 ### Waymo BIN 身份尾段
 
