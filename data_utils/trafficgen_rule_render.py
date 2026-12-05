@@ -140,6 +140,18 @@ def render(data, scenario, frames, output, controller):
                   vehicle_frames=int(((ints[...,1]==1)&(ints[...,2]!=0)).sum()),
                   traffic_controls=len(controls),
                   note="All visible vehicles verified as native rule controller; logged endpoints retained as goal references. Expert replay override disabled for this diagnostic only.")
+    motion = []
+    for j in range(flt.shape[1]):
+        valid = (ints[:, j, 2] != 0) & (ints[:, j, 1] == 1)
+        if not valid.any():
+            continue
+        consecutive = valid[1:] & valid[:-1]
+        distance = float(np.linalg.norm(np.diff(flt[:, j, :2], axis=0)[consecutive], axis=1).sum())
+        motion.append(dict(agent=int(ints[np.flatnonzero(valid)[0], j, 0]), distance_m=distance))
+    report["vehicle_motion"] = motion
+    report["moving_vehicles"] = sum(a["distance_m"] > 0.5 for a in motion)
+    report["visible_vehicles"] = len(motion)
+    print("Moving vehicles (>0.5 m):", report["moving_vehicles"], "/", len(motion))
     (output / "report.json").write_text(json.dumps(report, indent=2))
     print(output.resolve())
 
@@ -153,7 +165,11 @@ def main():
     args = p.parse_args()
     if args.output.exists():
         p.error("Choose a new output directory")
-    render(*rollout(args.map, args.controller, args.seed), args.output, args.controller)
+    from data_utils.trafficgen_rule_routes import add_rule_routes
+    args.output.mkdir(parents=True)
+    routed = args.output / "routed.bin"
+    add_rule_routes(args.map, routed, args.output / "route_report.json")
+    render(*rollout(routed, args.controller, args.seed), args.output, args.controller)
 
 
 if __name__ == "__main__":
