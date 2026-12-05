@@ -53,6 +53,8 @@ def inspect_map(args):
     from matplotlib.patches import Polygon
 
     data = load_native(args.bin)
+    if not 0 <= args.frame < FRAME_COUNT:
+        raise ValueError(f"Frame must be between 0 and {FRAME_COUNT-1}")
     args.output.mkdir(parents=True, exist_ok=False)
     fig, axis = plt.subplots(figsize=(14, 14))
     for road in data["roads"]:
@@ -65,10 +67,13 @@ def inspect_map(args):
         valid = np.flatnonzero(columns["valid"])
         rows.append(dict(bin_index=agent["id"], source_track_index=source_index,
                          track_id=track_id, type=agent["type"], valid_frames=len(valid),
-                         replay_only=bool(agent["mark_as_expert"])))
-        if not len(valid) or agent["type"] != 1:
+                         replay_only=bool(agent["mark_as_expert"]),
+                         selected_frame=args.frame,
+                         visible_at_selected_frame=bool(columns["valid"][args.frame]),
+                         valid_all_frames=len(valid) == FRAME_COUNT))
+        if not columns["valid"][args.frame] or agent["type"] != 1:
             continue
-        frame = int(valid[0])
+        frame = args.frame
         x, y, heading = (columns[key][frame] for key in ("x", "y", "h"))
         length, width = (columns[key][frame] for key in ("len", "wid"))
         corners = np.array([[length,width],[length,-width],[-length,-width],[-length,width]])/2
@@ -78,7 +83,8 @@ def inspect_map(args):
         axis.annotate(str(agent["id"]), (x,y), xytext=(4,5), textcoords="offset points", fontsize=9,
                       bbox=dict(facecolor="white", alpha=.8, edgecolor="none"))
     axis.set_aspect("equal")
-    axis.set_title("BIN vehicle indices; green = original SDC; first valid positions")
+    axis.set_title(f"BIN vehicle indices | frame {args.frame} | "
+                   f"t={args.frame * data['log_dt']:.2f}s | green = original SDC")
     fig.tight_layout()
     fig.savefig(args.output / "vehicle_ids.png", dpi=180)
     plt.close(fig)
@@ -243,6 +249,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect")
     inspect.add_argument("--bin", type=Path, required=True)
+    inspect.add_argument("--frame", type=int, default=0, help="One shared frame for all vehicles (0..90)")
     inspect.add_argument("--output", type=Path, required=True)
     select = commands.add_parser("prepare")
     select.add_argument("--bin", type=Path, required=True)
