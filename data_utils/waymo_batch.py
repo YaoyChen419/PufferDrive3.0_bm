@@ -240,7 +240,37 @@ def publish(args):
             entry = manifest["splits"].setdefault(split, dict(map_dir=split, maps=[]))
             filename = f'{native["scenario"]}.bin'
             copyfile(bin_path, target / filename)
-            entry["maps"].append(dict(**native, file=filename, source_record=row["record"], shard=row["shard"]))
+            metadata_dir = Path("metadata") / split / native["scenario"]
+            metadata_source = bin_path.parent
+            metadata_files = (
+                "canonical_map.json",
+                "scenario.json",
+                "bin_index_mapping.json",
+                "lane_width_quality.json",
+                "vehicle_compatibility.json",
+                "conversion_report.json",
+            )
+            for metadata_name in metadata_files:
+                source_metadata = metadata_source / metadata_name
+                if not source_metadata.is_file():
+                    raise FileNotFoundError(
+                        f"Missing conversion metadata {source_metadata}; reconvert this scenario"
+                    )
+                metadata_target = stage / metadata_dir / metadata_name
+                metadata_target.parent.mkdir(parents=True, exist_ok=True)
+                copyfile(source_metadata, metadata_target)
+            entry["maps"].append(dict(
+                **native,
+                file=filename,
+                source_split=split,
+                source_file=Path(row["source"]).name,
+                source_record=row["record"],
+                source_shard=row["shard"],
+                synthetic=False,
+                parent_scenario_id=native["scenario"],
+                metadata_dir=metadata_dir.as_posix(),
+                metadata_files=list(metadata_files),
+            ))
         if not manifest["splits"]:
             raise ValueError("No fixed-dt maps passed native Reset")
         write_json(stage / "manifest.json", manifest)
@@ -281,8 +311,19 @@ def check_dataset(args):
             native = check_bundle(binary)
             if native["scenario"] in seen:
                 raise ValueError(f"Duplicate embedded WOMD Scenario ID: {binary}")
-            if entries is not None and any(entries[binary.name].get(k) != native[k] for k in native):
-                raise ValueError(f"BIN identity differs from the manifest: {binary}")
+            if entries is not None:
+                entry = entries[binary.name]
+                if any(entry.get(k) != native[k] for k in native):
+                    raise ValueError(f"BIN identity differs from the manifest: {binary}")
+                metadata_dir = entry.get("metadata_dir")
+                metadata_files = entry.get("metadata_files")
+                if not isinstance(metadata_dir, str) or not isinstance(metadata_files, list) or not metadata_files:
+                    raise ValueError(f"Missing conversion metadata index: {binary}")
+                metadata_path = path.parent / metadata_dir
+                for metadata_name in metadata_files:
+                    if (not isinstance(metadata_name, str) or Path(metadata_name).name != metadata_name
+                            or not (metadata_path / metadata_name).is_file()):
+                        raise ValueError(f"Missing or unsafe conversion metadata for {binary}: {metadata_name}")
             if not when_fixed_dt(native["dt_s"], fixed_dt, NATIVE_DT_TOLERANCE):
                 raise ValueError(f"BIN incompatible with the dataset timestep: {binary}")
             seen.add(native["scenario"])
