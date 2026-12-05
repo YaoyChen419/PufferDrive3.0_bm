@@ -7,6 +7,10 @@ static bool validate_womd_roles(const Drive *env) {
     if (env->scenario_id[0] == '\0' || env->simulation_mode != SIMULATION_MODE_REPLAY || sdc < 0 || sdc >= env->num_total_agents
         || env->womd_sdc_track_index < 0 || env->num_policy_agents < 1
         || env->init_step < 0 || env->init_step >= env->scenario_length || env->scenario_length >= env->log_length
+        || env->policy_selection_start_frame < 0
+        || env->policy_selection_end_frame < env->policy_selection_start_frame
+        || env->policy_selection_end_frame >= env->scenario_length
+        || !isfinite(env->policy_min_path_distance_m) || env->policy_min_path_distance_m < 0.0f
         || !isfinite(env->log_dt) || env->log_dt <= 0 || !isfinite(env->dt) || env->dt <= 0
         || fabsf(env->log_dt - env->dt) > 0.0001f
         || (env->goal_source != GOAL_SOURCE_GT && env->goal_source != GOAL_SOURCE_GT_MAP)) {
@@ -34,16 +38,31 @@ static bool validate_womd_roles(const Drive *env) {
     return true;
 }
 
-static bool womd_policy_candidate(const Agent *agent, int frame) {
+static float womd_policy_goal_distance(const Agent *agent, int start_frame, int end_frame, bool *eligible) {
+    *eligible = false;
     if (agent->type != VEHICLE || agent->mark_as_expert) {
-        return false;
+        return 0.0f;
     }
-    int last = agent->trajectory_size - 1;
-    while (last > frame && agent->log_valid[last] != 1) {
-        last--;
+    if (end_frame >= agent->trajectory_size) {
+        end_frame = agent->trajectory_size - 1;
     }
-    return hypotf(agent->log_trajectory_x[last] - agent->log_trajectory_x[frame],
-                  agent->log_trajectory_y[last] - agent->log_trajectory_y[frame]) >= WOMD_MIN_POLICY_GOAL_DISTANCE_M;
+    int first_valid = -1;
+    for (int frame = start_frame; frame <= end_frame; frame++) {
+        if (agent->log_valid[frame] == 1) {
+            first_valid = frame;
+            break;
+        }
+    }
+    if (first_valid < 0) {
+        return 0.0f;
+    }
+    *eligible = true;
+    int last_valid = agent->trajectory_size - 1;
+    while (last_valid > first_valid && agent->log_valid[last_valid] != 1) {
+        last_valid--;
+    }
+    return hypotf(agent->log_trajectory_x[last_valid] - agent->log_trajectory_x[first_valid],
+                  agent->log_trajectory_y[last_valid] - agent->log_trajectory_y[first_valid]);
 }
 
 static bool set_womd_roles(Drive *env) {
@@ -57,24 +76,77 @@ static bool set_womd_roles(Drive *env) {
     env->active_agent_indices = malloc(count * sizeof(int));
     env->static_agent_indices = malloc(count * sizeof(int));
     env->expert_static_agent_indices = malloc(count * sizeof(int));
+    bool *selected = calloc(count, sizeof(bool));
+    float *path_distance = calloc(count, sizeof(float));
+    bool *eligible = calloc(count, sizeof(bool));
 
-    if (!env->active_agent_indices || !env->static_agent_indices || !env->expert_static_agent_indices) {
+    if (!env->active_agent_indices || !env->static_agent_indices || !env->expert_static_agent_indices
+        || !selected || !path_distance || !eligible) {
+        free(selected);
+        free(path_distance);
+        free(eligible);
         return false;
     }
     env->active_agent_indices[env->active_agent_count++] = sdc;
+    selected[sdc] = true;
     env->agents[sdc].active_agent = 1;
     env->agents[sdc].controller = CONTROLLER_POLICY;
+
+    if (!human_replay) {
+        for (int i = 0; i < count; i++) {
+            if (i == sdc) {
+                continue;
+            }
+            path_distance[i] = womd_policy_goal_distance(
+                &env->agents[i],
+                env->policy_selection_start_frame,
+                env->policy_selection_end_frame,
+                &eligible[i]
+            );
+        }
+        // First select vehicles meeting the configured path-distance target, then fill by longest distance.
+        for (int pass = 0; pass < 2 && env->active_agent_count < limit; pass++) {
+            while (env->active_agent_count < limit) {
+                int best = -1;
+                for (int i = 0; i < count; i++) {
+                    if (selected[i] || !eligible[i]) {
+                        continue;
+                    }
+                    bool meets_target = path_distance[i] >= env->policy_min_path_distance_m;
+                    if ((pass == 0) != meets_target) {
+                        continue;
+                    }
+                    if (best < 0 || path_distance[i] > path_distance[best]
+                        || (path_distance[i] == path_distance[best] && i < best)) {
+                        best = i;
+                    }
+                }
+                if (best < 0) {
+                    break;
+                }
+                Agent *agent = &env->agents[best];
+                selected[best] = true;
+                agent->active_agent = 1;
+                agent->controller = CONTROLLER_POLICY;
+                env->active_agent_indices[env->active_agent_count++] = best;
+            }
+        }
+    }
+
     for (int i = 0; i < count; i++) {
         Agent *agent = &env->agents[i];
         invalidate_agent(agent);
-        if (i == sdc || agent->log_valid[env->init_step] != 1
-            || (env->init_mode != INIT_MODE_CREATE_ALL_VALID && agent->type != VEHICLE)) {
+        if (i == sdc || selected[i]) {
             continue;
         }
-        if (env->active_agent_count < limit && womd_policy_candidate(agent, env->init_step)) {
-            agent->active_agent = 1;
-            agent->controller = CONTROLLER_POLICY;
-            env->active_agent_indices[env->active_agent_count++] = i;
+        bool has_logged_state = false;
+        for (int frame = 0; frame < agent->trajectory_size; frame++) {
+            if (agent->log_valid[frame] == 1) {
+                has_logged_state = true;
+                break;
+            }
+        }
+        if (!has_logged_state || (env->init_mode != INIT_MODE_CREATE_ALL_VALID && agent->type != VEHICLE)) {
             continue;
         }
         int controller = agent->type == VEHICLE ? env->non_sdc_controller : env->non_vehicle_controller;
@@ -90,5 +162,8 @@ static bool set_womd_roles(Drive *env) {
         }
     }
     env->num_agents = env->active_agent_count + env->static_agent_count;
+    free(selected);
+    free(path_distance);
+    free(eligible);
     return true;
 }
