@@ -430,7 +430,7 @@ directly, so no venv activation is needed. If your interpreter lives elsewhere
 
 ### 1．安装
 
-在本机和 AutoDL 分别激活 OpenGigaFlow 环境，按仓库的安装步骤安装并编译。AutoDL 使用镜像中已安装的 CUDA Torch。需要 SwanLab 或 FastDSAC 时，按下列方式安装依赖，保留已有 Torch：
+在负责发布地图的机器和 AutoDL 分别激活 OpenGigaFlow 环境，按仓库的安装步骤安装并编译。AutoDL 使用镜像中已安装的 CUDA Torch。需要 SwanLab 或 FastDSAC 时，按下列方式安装依赖，保留已有 Torch：
 
 ~~~bash
 uv pip install --no-build-isolation -e '.[swanlab]' ninja
@@ -446,25 +446,41 @@ python setup.py build_ext --inplace --force
 
 ~~~bash
 PY123D_ROOT=/path/to/py123d
-WOMD_INPUT=/data/womd/training
-WAYMO_WORK=/data/opengigaflow/waymo-work-v3
-
 uv venv --python 3.11 .venv-convert
 uv pip install --python .venv-convert/bin/python \
     --default-index https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
     -r data_utils/waymo-converter-requirements.txt
 uv pip install --python .venv-convert/bin/python --no-deps "$PY123D_ROOT"
+~~~
+
+可先转换一条记录查看几何和信号结果。`--records 3` 从零计数，对应分片的第 4 条记录。正式地图集使用下方的批量发布流程。
+
+~~~bash
+WOMD_SHARD=/data/womd/training/training.tfrecord-00000-of-01000
+CHECK_DIR=$(mktemp -d)
+.venv-convert/bin/python -m data_utils.womd_to_opengigaflow3_map \
+    "$WOMD_SHARD" --records 3 --output "$CHECK_DIR/converted"
+.venv-convert/bin/python -m data_utils.waymo_batch check "$CHECK_DIR/converted"
+~~~
+
+查看 `"$CHECK_DIR/converted/conversion_report.json"` 中的信号记录。停止线优先使用源边界，报告列出通过几何检查的估算和仍省略的原因。
+
+批量输入可指定单个分片或分片目录。v5 使用新的工作目录，相同版本、输入和工作目录可继续转换。用 `--limit-per-shard 5` 检查每个分片的前 5 条时，请使用独立工作目录。
+
+~~~bash
+WOMD_INPUT=/data/womd/training
+WAYMO_WORK=/data/opengigaflow/waymo-work-v5
 
 .venv-convert/bin/python -m data_utils.waymo_batch convert \
     "$WOMD_INPUT" --split train --output "$WAYMO_WORK"
 python -m data_utils.waymo_batch publish --output "$WAYMO_WORK"
-python -m data_utils.waymo_batch check opengigaflow/resources/waymo
+python -m data_utils.waymo_batch check opengigaflow/resources/waymo/manifest.json
 tar -czf /tmp/waymo-bins.tar.gz -C opengigaflow/resources waymo/train
 ~~~
 
-单场景可用 `.venv-convert/bin/python -m data_utils.womd_to_opengigaflow3_map <TFRecord 或 .pb> --records 0 --output <新目录>`。批量转换的 `--limit-per-shard 5` 可用于只检查每个分片的前 5 条。转换器保留源实测步长，记录其与 0.1 秒的偏差和均匀时间轴最大误差。默认筛除偏离 0.1 秒超过 0.0001 秒，或时间戳相对均匀时间轴最大误差超过 0.001 秒的场景。v3 转换应使用新的工作目录。
+`publish` 使用已激活的 OpenGigaFlow 环境检查原生起点和跨划分重复。若默认发布目录已存在，用 `--destination` 指定新目录，并相应调整校验与打包路径。原有 BIN 保持可读，停止线更新在重新转换后生效。
 
-同时转换多个划分时，将 `"$WOMD_INPUT" --split train` 换为 `--dataset-manifest /path/to/input.json`，例如 `{"train":["raw/train"],"validation":["raw/validation"]}`。打包时在 `waymo/train` 后追加需要上传的划分目录。转换可用相同输入和工作目录续跑，发布会校验原生起点和跨划分重复。清华镜像返回 403 时可改用 `https://pypi.org/simple`。
+同时处理多个划分时，将 `"$WOMD_INPUT" --split train` 换为 `--dataset-manifest /path/to/input.json`，例如 `{"train":["raw/train"],"validation":["raw/validation"]}`。打包时追加需要上传的划分目录。转换保留源实测步长，默认筛除步长偏离 0.1 秒超过 0.0001 秒，或时间戳相对均匀时间轴最大误差超过 0.005 秒的场景。清华镜像返回 403 时，可改用 `https://pypi.org/simple`。
 
 ### 3．AutoDL 解包、校验和训练
 
@@ -497,7 +513,7 @@ OMP_NUM_THREADS=1 SWANLAB_LOGDIR="$PWD/swanlog/$RUN" opengigaflow train +waymo=f
     train.data_dir="experiments/$RUN" run_name="$RUN" swanlab=true swanlab_project=opengigaflow
 ~~~
 
-两套预设共用原生并行默认值（128 worker，每批 64 个）和 80 tick 换图周期。单卡按容量覆盖 `vec.num_envs`，PPO 还可按需覆盖 `train.minibatch_size` 和 `train.max_minibatch_size`。FastDSAC 正式 Critic batch 为 `32768`，UTD 为 `4`。短测可追加 `+waymo_profile=smoke`，并显式传入小步数预算；FastDSAC 短测可同时覆盖 `fastdsac.batch_size` 和 `fastdsac.learning_starts`。
+两套预设共用原生并行默认值（128 worker，每批 64 个）和 910 个 Drive tick 的换图周期。单卡按容量覆盖 `vec.num_envs`，PPO 还可按需覆盖 `train.minibatch_size` 和 `train.max_minibatch_size`。FastDSAC 正式 Critic batch 为 `32768`，UTD 为 `4`。短测可追加 `+waymo_profile=smoke`，并显式传入小步数预算；FastDSAC 短测可同时覆盖 `fastdsac.batch_size` 和 `fastdsac.learning_starts`。
 
 ### Waymo BIN 身份尾段
 

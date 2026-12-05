@@ -113,8 +113,11 @@ def _verify_round_trip(actual, expected):
         if not np.array_equal(np.asarray(before["goal"], dtype=np.float32), after["goal"]):
             raise ValueError(f"BIN round trip changed agent goal {before['id']}")
     for b, a in zip(expected["traffic"], actual["traffic"], strict=True):
-        if list(a["states"]) != b["states"]:
-            raise ValueError("BIN round trip changed signal timeline")
+        if (list(a["states"]) != b["states"] or tuple(a["controlled_lanes"]) != tuple(b["controlled_lanes"])
+                or a["type"] != b["type"] or a["id"] != b["id"]
+                or not np.array_equal(np.asarray(b["stop_line"], dtype=np.float32), a["stop_line"])
+                or not np.array_equal(np.asarray(b["heading"], dtype=np.float32), a["heading"])):
+            raise ValueError("BIN round trip changed traffic control geometry, lanes, or timeline")
     for b, a in zip(expected["roads"], actual["roads"], strict=True):
         if "widths" in b and not np.array_equal(np.asarray(b["widths"], dtype=np.float32), a["widths"]):
             raise ValueError("BIN round trip changed lane widths")
@@ -154,8 +157,8 @@ def convert(input_path, record, directory, args, *, proto=None):
         stage.mkdir()
         ids, actors, drift = _pack_agents(proto, canonical.metadata.frame.source_origin, projection)
         _preserve_objects(args, canonical, projection)
-        boundaries, widths = apply_widths(canonical, projection["roads"], index)
-        signals, skipped = apply_signals(canonical, scenario, projection, index, boundaries)
+        boundaries, widths, estimates = apply_widths(canonical, projection["roads"], index)
+        signals, skipped = apply_signals(canonical, scenario, projection, index, boundaries, estimates)
         projection.update(has_phase_section=True, has_width_section=True)
         index = replace(index, agents_by_index=ids,
                         traffic_by_index=index.traffic_by_index + tuple(row["feature_id"] for row in signals))

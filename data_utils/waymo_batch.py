@@ -20,7 +20,7 @@ from tools.waymo_converter.validator import validate_bin
 SPLITS = ("train", "validation", "test")
 CONVERSION_SPLITS = ("train", "validation")
 MANIFEST_SCHEMA = "opengigaflow.waymo.native.v1"
-CONVERTER_VERSION = "structured-bin-v4/batch-v4"
+CONVERTER_VERSION = "structured-bin-v5/batch-v5"
 NATIVE_DT_TOLERANCE = .0001
 
 
@@ -203,7 +203,9 @@ def publish(args):
     config = load_config("opengigaflow", ["+waymo=native_jerk"])["env"]
     fixed_dt = inventory["settings"]["fixed_dt"]
     converter = inventory["settings"].get("converter")
-    if converter not in (CONVERTER_VERSION, "structured-bin-v2/batch-v2"):
+    if converter not in (
+        CONVERTER_VERSION, "structured-bin-v4/batch-v4", "structured-bin-v3/batch-v3", "structured-bin-v2/batch-v2",
+    ):
         raise ValueError(f"Unsupported conversion inventory version: {converter}")
     exclusions = [dict(scenario=row["scenario"], reason="fixed_dt", dt_s=row["source_dt_s"])
                   for row in inventory["records"] if row["status"] == "filtered" and row.get("reason") == "fixed_dt"]
