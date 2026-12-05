@@ -1,0 +1,23 @@
+# Native Waymo closed-loop visualization. Keep the checkpoint's observation,
+# reward and dynamics settings; do not apply the CARLA benchmark defaults.
+# Evaluation still uses eval_mode and deterministic actions.
+env: {}
+
+benchmarks:
+  - name: waymo_render
+    seed: 42
+    num_scenarios: 1
+    env:
+      simulation_mode: replay
+      control_mode: multi_policy_train
+      map_dir: opengigaflow/resources/waymo/train
+      num_maps: 1
+      max_agents_per_env: 150
+      scenario_length: 90
+      dt: 0.1
+      goal_source: gt_map
+      init_step: 0
+      compute_eval_metrics: true
+      stagger_first_episode: false
+      termination_mode: false
+      eval_training_render: false
