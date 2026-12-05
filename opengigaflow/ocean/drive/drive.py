@@ -92,7 +92,7 @@ class Drive(opengigaflow.VecEnv):
         init_step=0,
         policy_selection_start_frame=0,
         policy_selection_end_frame=10,
-        policy_min_path_distance_m=15.0,
+        policy_min_goal_distance_m=15.0,
         init_step_min_horizon=20,
         stagger_first_episode=False,
         eval_mode=0,
@@ -408,13 +408,13 @@ class Drive(opengigaflow.VecEnv):
         self.init_step = init_step
         self.policy_selection_start_frame = int(policy_selection_start_frame)
         self.policy_selection_end_frame = int(policy_selection_end_frame)
-        self.policy_min_path_distance_m = float(policy_min_path_distance_m)
+        self.policy_min_goal_distance_m = float(policy_min_goal_distance_m)
         if control_mode in ("multi_policy_train", "human_replay"):
             if (self.policy_selection_start_frame < 0
                     or self.policy_selection_end_frame < self.policy_selection_start_frame
                     or self.policy_selection_end_frame >= scenario_length
-                    or not np.isfinite(self.policy_min_path_distance_m)
-                    or self.policy_min_path_distance_m < 0.0):
+                    or not np.isfinite(self.policy_min_goal_distance_m)
+                    or self.policy_min_goal_distance_m < 0.0):
                 raise ValueError("Invalid WOMD policy-selection frame window or distance threshold")
         # shortest first episode when stagger_first_episode is on
         self.init_step_min_horizon = int(init_step_min_horizon)
@@ -503,7 +503,7 @@ class Drive(opengigaflow.VecEnv):
             init_step=self.init_step,
             policy_selection_start_frame=self.policy_selection_start_frame,
             policy_selection_end_frame=self.policy_selection_end_frame,
-            policy_min_path_distance_m=self.policy_min_path_distance_m,
+            policy_min_goal_distance_m=self.policy_min_goal_distance_m,
             goal_source=self.goal_source,
             goal_radius=self.goal_radius,
             seed=self.random_seed,
@@ -621,7 +621,7 @@ class Drive(opengigaflow.VecEnv):
             "init_step": self.init_step,
             "policy_selection_start_frame": self.policy_selection_start_frame,
             "policy_selection_end_frame": self.policy_selection_end_frame,
-            "policy_min_path_distance_m": self.policy_min_path_distance_m,
+            "policy_min_goal_distance_m": self.policy_min_goal_distance_m,
             "init_step_min_horizon": self.init_step_min_horizon,
             "stagger_first_episode": self.stagger_first_episode,
             "init_mode": self.init_mode,
