@@ -228,7 +228,7 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
     int init_step = unpack(kwargs, "init_step");
     int policy_selection_start_frame = unpack(kwargs, "policy_selection_start_frame");
     int policy_selection_end_frame = unpack(kwargs, "policy_selection_end_frame");
-    float policy_min_path_distance_m = (float) unpack(kwargs, "policy_min_path_distance_m");
+    float policy_min_goal_distance_m = (float) unpack(kwargs, "policy_min_goal_distance_m");
     int goal_source = unpack(kwargs, "goal_source");
     float goal_radius = (float) unpack(kwargs, "goal_radius");
     uint64_t seed;
@@ -360,7 +360,7 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->init_step = init_step;
         env->policy_selection_start_frame = policy_selection_start_frame;
         env->policy_selection_end_frame = policy_selection_end_frame;
-        env->policy_min_path_distance_m = policy_min_path_distance_m;
+        env->policy_min_goal_distance_m = policy_min_goal_distance_m;
         env->goal_source = goal_source;
         env->goal_radius = goal_radius;
         env->num_max_agents = max_agents_per_env;
@@ -634,7 +634,7 @@ static int my_init(Drive *env, PyObject *kwargs) {
     env->init_step = (int) unpack(kwargs, "init_step");
     env->policy_selection_start_frame = (int) unpack(kwargs, "policy_selection_start_frame");
     env->policy_selection_end_frame = (int) unpack(kwargs, "policy_selection_end_frame");
-    env->policy_min_path_distance_m = (float) unpack(kwargs, "policy_min_path_distance_m");
+    env->policy_min_goal_distance_m = (float) unpack(kwargs, "policy_min_goal_distance_m");
     env->init_step_min_horizon = (int) unpack(kwargs, "init_step_min_horizon");
     env->stagger_first_episode = (int) unpack(kwargs, "stagger_first_episode");
     if (env->stagger_first_episode
