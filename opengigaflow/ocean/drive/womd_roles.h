@@ -90,7 +90,11 @@ static bool set_womd_roles(Drive *env) {
     env->active_agent_indices[env->active_agent_count++] = sdc;
     selected[sdc] = true;
     env->agents[sdc].active_agent = 1;
-    env->agents[sdc].controller = CONTROLLER_POLICY;
+    // Opt in to rule-only visualization without changing normal policy training.
+    bool rule_only = !human_replay
+        && (env->sdc_controller == CONTROLLER_IDM || env->sdc_controller == CONTROLLER_PDM)
+        && (env->non_sdc_controller == CONTROLLER_IDM || env->non_sdc_controller == CONTROLLER_PDM);
+    env->agents[sdc].controller = rule_only ? env->sdc_controller : CONTROLLER_POLICY;
 
     if (!human_replay) {
         for (int i = 0; i < count; i++) {
@@ -127,7 +131,7 @@ static bool set_womd_roles(Drive *env) {
                 Agent *agent = &env->agents[best];
                 selected[best] = true;
                 agent->active_agent = 1;
-                agent->controller = CONTROLLER_POLICY;
+                agent->controller = rule_only ? env->non_sdc_controller : CONTROLLER_POLICY;
                 env->active_agent_indices[env->active_agent_count++] = best;
             }
         }
