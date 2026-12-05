@@ -5,15 +5,13 @@ from scipy.spatial import cKDTree
 from shapely import STRtree, get_x, get_y, intersection, linestrings, point_on_surface
 
 FRAME_COUNT = 91
-INIT_FRAME = 10
+INIT_FRAME = 0
 NOMINAL_DT_S = 0.1
 NATIVE_DT_TOLERANCE = 0.0001
-MAX_TIMING_DRIFT_S = 0.001
+MAX_TIMING_DRIFT_S = 0.005
 _EDGE_LAYER_TOLERANCE_M = 0.2
 DEFAULT_SCREENING = {
-    "max_edge_z_span_m": 4.0,
     "max_crossing_layer_gap_m": 2.0,
-    "min_start_vehicles": 12,
 }
 
 def maximum_crossing_layer_gap(proto):
@@ -72,8 +70,7 @@ def screen(proto, settings):
     if not proto.HasField("sdc_track_index") or not 0 <= proto.sdc_track_index < len(proto.tracks):
         return row, "sdc_index"
     sdc = proto.tracks[proto.sdc_track_index]
-    vehicles = sum(track.object_type == 1 and track.states[INIT_FRAME].valid for track in proto.tracks)
-    row.update(vehicles_at_frame_10=vehicles, sdc_track_id=sdc.id, sdc_index=proto.sdc_track_index)
+    row.update(sdc_track_id=sdc.id, sdc_index=proto.sdc_track_index)
     if not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
         return row, "native_bin_timebase"
     dt = float((times[-1] - times[0]) / (len(times) - 1))
@@ -82,8 +79,8 @@ def screen(proto, settings):
                uniform_timebase_max_drift_s=drift)
     if drift > MAX_TIMING_DRIFT_S:
         return row, "native_bin_timebase"
-    if vehicles < settings["min_start_vehicles"] or sdc.object_type != 1 or not sdc.states[INIT_FRAME].valid:
-        return row, "insufficient_starting_vehicles"
+    if sdc.object_type != 1 or not sdc.states[INIT_FRAME].valid:
+        return row, "sdc_invalid_at_frame_0"
     edges = road_edge_polylines(proto)
     edge_z = np.array([p.z for feature in proto.map_features if feature.HasField("road_edge")
                        for p in feature.road_edge.polyline])
@@ -94,9 +91,8 @@ def screen(proto, settings):
         return row, "nonfinite_road_edge"
     if _stacked_road_edges(edge_points):
         return row, "stacked_road_edge"
+    # Record elevation span for diagnosis; it is not a rejection rule by itself.
     row.update(road_edge_z_span_m=float(np.ptp(edge_z)), road_edge_filter_passed=True)
-    if row["road_edge_z_span_m"] > settings["max_edge_z_span_m"]:
-        return row, "edge_elevation_span"
     layer_gap = maximum_crossing_layer_gap(proto)
     row["max_crossing_lane_layer_gap_m"] = layer_gap
     if layer_gap is None or layer_gap > settings["max_crossing_layer_gap_m"]:
