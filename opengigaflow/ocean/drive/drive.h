@@ -196,6 +196,9 @@ struct Drive {
     int init_mode;
     int control_mode;
     int num_policy_agents;
+    int policy_selection_start_frame;
+    int policy_selection_end_frame;
+    float policy_min_path_distance_m;
     int womd_sdc_idx;
     int womd_sdc_track_index;
     bool has_womd_identity;
