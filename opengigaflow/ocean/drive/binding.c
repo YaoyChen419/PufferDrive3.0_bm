@@ -121,6 +121,7 @@ static PyObject *agent_state_list(const Drive *env) {
             || (env->has_womd_identity
                 && (set_dict_item(agent_dict, "womd_track_index", PyLong_FromUnsignedLong(agent->womd_track_index)) < 0
                     || set_dict_item(agent_dict, "womd_track_id", PyLong_FromLong(agent->womd_track_id)) < 0))
+            || set_dict_item(agent_dict, "controller", PyLong_FromLong(agent->controller)) < 0
             || set_dict_item(agent_dict, "mark_as_expert", PyLong_FromLong(agent->mark_as_expert)) < 0
             || set_float_list(agent_dict, "metrics_array", agent->metrics_array, NUM_METRICS) < 0) {
             Py_DECREF(agent_list);
