@@ -110,7 +110,6 @@ class Drive(opengigaflow.VecEnv):
         pdm_horizon_s=4.0,
         replay_expert_agents=1,
         map_dir=None,
-        map_files_override=None,
         config_only=False,
         cache_domain_share=None,
         goal_regen_mode="finite",
@@ -157,6 +156,7 @@ class Drive(opengigaflow.VecEnv):
         phantom_braking_prob=0.0,
         phantom_braking_trigger_prob=0.0,
         phantom_braking_duration_seconds=1.0,
+        map_files_override=None,
     ):
         self.dt = dt
         self.base_max_speed_mps = float(base_max_speed_mps)
