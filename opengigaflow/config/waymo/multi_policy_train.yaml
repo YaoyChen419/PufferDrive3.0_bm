@@ -3,7 +3,8 @@ env:
   simulation_mode: replay
   control_mode: multi_policy_train
   map_dir: opengigaflow/resources/waymo/train
-  num_maps: 1
+  num_maps: 5
+  allow_map_subset: true
   num_policy_agents: 8
   non_sdc_controller: idm
   goal_source: gt_map
