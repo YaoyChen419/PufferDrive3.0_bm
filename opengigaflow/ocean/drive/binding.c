@@ -362,6 +362,7 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->policy_selection_end_frame = policy_selection_end_frame;
         env->policy_min_goal_distance_m = policy_min_goal_distance_m;
         env->goal_source = goal_source;
+        env->replay_single_goal = (int) unpack(kwargs, "replay_single_goal");
         env->goal_radius = goal_radius;
         env->num_max_agents = max_agents_per_env;
         env->eval_mode = eval_mode;
@@ -618,6 +619,7 @@ static int my_init(Drive *env, PyObject *kwargs) {
         return -1;
     }
     env->goal_reach_requires_speed = (int) unpack(kwargs, "goal_reach_requires_speed");
+    env->replay_single_goal = (int) unpack(kwargs, "replay_single_goal");
     env->scenario_length = (int) unpack(kwargs, "scenario_length");
     env->termination_mode = (int) unpack(kwargs, "termination_mode");
     env->inactive_agent_threshold = (float) unpack(kwargs, "inactive_agent_threshold");

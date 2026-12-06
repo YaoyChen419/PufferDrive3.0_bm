@@ -74,6 +74,7 @@ class Drive(opengigaflow.VecEnv):
         conditioning_accel_scale=1.0,
         conditioning_speed_scale=1.5,
         goal_reach_requires_speed=False,
+        replay_single_goal=False,
         scenario_length=None,
         resample_frequency=91,
         num_maps=100,
@@ -198,6 +199,7 @@ class Drive(opengigaflow.VecEnv):
                 f"[{binding.CONDITIONING_ACC_MIN}, {binding.CONDITIONING_ACC_MAX}]. Got: {conditioning_accel_scale}"
             )
         self.goal_reach_requires_speed = int(bool(goal_reach_requires_speed))
+        self.replay_single_goal = int(bool(replay_single_goal))
         self.reward_conditioning = reward_conditioning
         self.reward_randomization = reward_randomization
         self.compute_eval_metrics = compute_eval_metrics
@@ -449,6 +451,11 @@ class Drive(opengigaflow.VecEnv):
         }[control_mode]
 
         self.num_policy_agents = num_policy_agents
+        if replay_single_goal and (
+            simulation_mode != "replay" or control_mode != "multi_policy_train"
+            or goal_source != "gt" or num_goals != 1 or stagger_first_episode
+        ):
+            raise ValueError("replay_single_goal requires multi_policy_train replay, one gt goal and no stagger_first_episode")
         if control_mode in ("multi_policy_train", "human_replay"):
             if simulation_mode != "replay" or goal_source not in ("gt", "gt_map"):
                 raise ValueError("WOMD control modes require replay and gt or gt_map goals")
@@ -513,6 +520,7 @@ class Drive(opengigaflow.VecEnv):
             policy_selection_end_frame=self.policy_selection_end_frame,
             policy_min_goal_distance_m=self.policy_min_goal_distance_m,
             goal_source=self.goal_source,
+            replay_single_goal=self.replay_single_goal,
             goal_radius=self.goal_radius,
             seed=self.random_seed,
             min_agents_per_env=self.min_agents_per_env,
@@ -617,6 +625,7 @@ class Drive(opengigaflow.VecEnv):
             "conditioning_accel_scale": self.conditioning_accel_scale,
             "conditioning_speed_scale": self.conditioning_speed_scale,
             "goal_reach_requires_speed": self.goal_reach_requires_speed,
+            "replay_single_goal": self.replay_single_goal,
             "scenario_length": int(self.scenario_length) if self.scenario_length is not None else None,
             "termination_mode": int(self.termination_mode),
             "inactive_agent_threshold": float(self.inactive_agent_threshold),
@@ -741,7 +750,8 @@ class Drive(opengigaflow.VecEnv):
             self.masks[:] = 0
             return (self.observations, self.rewards, self.terminals, self.truncations, info)
         self._resample_pending = False
-        self.tick = 0
+        # The map-reset call is the first step of the next 910-call period, as in SPiCED.
+        self.tick = 1 if self.replay_single_goal and not self.eval_mode else 0
         # Read this batch's finished episodes before the envs are resampled/closed.
         episode_summaries = binding.vec_per_episode_log(self.c_envs) if self.eval_mode else []
         for summary in episode_summaries:

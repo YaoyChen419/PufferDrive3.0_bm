@@ -6,7 +6,8 @@ static bool validate_womd_roles(const Drive *env) {
     int sdc = env->womd_sdc_idx;
     if (env->scenario_id[0] == '\0' || env->simulation_mode != SIMULATION_MODE_REPLAY || sdc < 0 || sdc >= env->num_total_agents
         || env->womd_sdc_track_index < 0 || env->num_policy_agents < 1
-        || env->init_step < 0 || env->init_step >= env->scenario_length || env->scenario_length >= env->log_length
+        || env->init_step < 0 || env->init_step >= env->scenario_length
+        || (!env->replay_single_goal && env->scenario_length >= env->log_length)
         || env->policy_selection_start_frame < 0
         || env->policy_selection_end_frame < env->policy_selection_start_frame
         || env->policy_selection_end_frame >= env->scenario_length

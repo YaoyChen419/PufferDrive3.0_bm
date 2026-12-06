@@ -497,6 +497,8 @@ NUM_MAPS=$(find "$MAP_DIR" -maxdepth 1 -type f -name '*.bin' -printf . | wc -c)
 
 **PPO**
 
+Waymo 训练沿用 SPiCED 的单终点任务：读取 BIN 中每车的最终目标，距离小于 2 m 且速度低于 3 m/s 时结算目标奖励并移除车辆。碰撞、出界、闯红灯和违反停车标志只产生原有惩罚。所有策略车完成或到达回合时长后重置，不按失效车辆比例提前重置。回合为 110 次环境调用（109 次运动与一次重置），关闭首回合错峰。地图每 910 次环境调用截断旧地图，下一次返回新地图初始观测，并计入下一个换图周期；结束前观测保留给 PPO 和 FastDSAC 处理截断。两种算法均使用一个目标的 OpenGigaFlow 观测编码及原有奖励公式。
+
 ~~~bash
 RUN="ppo-waymo-jerk-100m-$(date +%Y%m%d-%H%M%S)"
 OMP_NUM_THREADS=1 SWANLAB_LOGDIR="$PWD/swanlog/$RUN" opengigaflow train +waymo=native_jerk \
@@ -513,7 +515,7 @@ OMP_NUM_THREADS=1 SWANLAB_LOGDIR="$PWD/swanlog/$RUN" opengigaflow train +waymo=f
     train.data_dir="experiments/$RUN" run_name="$RUN" swanlab=true swanlab_project=opengigaflow
 ~~~
 
-两套预设共用原生并行默认值（128 worker，每批 64 个）和 910 个 Drive tick 的换图周期。单卡按容量覆盖 `vec.num_envs`，PPO 还可按需覆盖 `train.minibatch_size` 和 `train.max_minibatch_size`。FastDSAC 正式 Critic batch 为 `32768`，UTD 为 `4`。短测可追加 `+waymo_profile=smoke`，并显式传入小步数预算；FastDSAC 短测可同时覆盖 `fastdsac.batch_size` 和 `fastdsac.learning_starts`。
+两套预设共用原生并行默认值（128 worker，每批 64 个）和 910 次环境调用的换图周期。单卡按容量覆盖 `vec.num_envs`，PPO 还可按需覆盖 `train.minibatch_size` 和 `train.max_minibatch_size`。FastDSAC 正式 Critic batch 为 `32768`，UTD 为 `4`。短测可追加 `+waymo_profile=smoke`，并显式传入小步数预算；FastDSAC 短测可同时覆盖 `fastdsac.batch_size` 和 `fastdsac.learning_starts`。
 
 ### Waymo BIN 身份尾段
 

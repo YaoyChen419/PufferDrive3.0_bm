@@ -134,6 +134,7 @@ env:
   goal_speed: 3.0
   # true: the final goal is only consumed below goal speed (GIGAFLOW R_goal); false: consumed on entry, reward gated
   goal_reach_requires_speed: true
+  replay_single_goal: false
   # Number of target waypoints in the observation (including goal)
   num_goals: 3
   # Waypoint spacing range in meters when building path

@@ -196,6 +196,7 @@ struct Drive {
     int init_mode;
     int control_mode;
     int num_policy_agents;
+    int replay_single_goal;
     int policy_selection_start_frame;
     int policy_selection_end_frame;
     float policy_min_goal_distance_m;
@@ -1052,6 +1053,15 @@ static bool uses_womd_roles(const Drive *env) {
 }
 
 static void generate_new_goals_from_log(Drive *env, Agent *agent, int start_frame) {
+    if (env->replay_single_goal) {
+        agent->list_goal_x[0] = agent->gt_goal_x;
+        agent->list_goal_y[0] = agent->gt_goal_y;
+        agent->list_goal_z[0] = agent->gt_goal_z;
+        agent->list_goal_lane[0] = -1;
+        agent->goal_count = 1;
+        set_current_goal(agent, 0);
+        return;
+    }
     // GT: logged points without a lane; GT_MAP: snapped onto a co-directional lane, hiding the expert's exact pose
     int start = start_frame > 0 ? start_frame : 0;
     int last = agent->trajectory_size - 1;
@@ -2065,8 +2075,9 @@ static void add_log(Drive *env) {
         episode_log.avg_speed_per_agent += avg_speed_per_agent / safe_timestep;
         int num_goals_reached = env->logs[i].num_goals_reached;
         episode_log.num_goals_reached += num_goals_reached;
-        // Score: 1 per agent that reached its full goal set without being removed/stopped.
-        if (num_goals_reached >= env->num_goals && !agent->removed && !agent->stopped) {
+        // Single-goal completion removes the vehicle after its goal reward is recorded.
+        if (num_goals_reached >= env->num_goals
+            && (env->replay_single_goal || (!agent->removed && !agent->stopped))) {
             episode_log.score += 1.0f;
         }
         if (!offroad && !collided && !red_light_violations && !stop_sign_violations && num_goals_reached < 1) {
@@ -2190,6 +2201,10 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
         agent->reward_coefs[REWARD_COEF_STEER] = 1.0f;
         agent->reward_coefs[REWARD_COEF_ACC] = env->conditioning_accel_scale;
         agent->reward_coefs[REWARD_COEF_SPEED] = env->max_speed_mps / env->base_max_speed_mps;
+    }
+    if (env->replay_single_goal) {
+        agent->reward_coefs[REWARD_COEF_GOAL_RADIUS] = env->goal_radius;
+        agent->reward_coefs[REWARD_COEF_GOAL_SPEED] = env->goal_speed;
     }
 }
 
@@ -4294,10 +4309,14 @@ static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
         agent->sim_x,
         agent->sim_y);
     float goal_z_dist = fabsf(agent->sim_z - agent->current_goal_z);
+    if (env->replay_single_goal) {
+        distance_to_goal = hypotf(agent->sim_x - agent->current_goal_x, agent->sim_y - agent->current_goal_y);
+    }
     bool final_goal_too_fast = env->goal_reach_requires_speed && agent->current_goal_idx == agent->goal_count - 1
-        && agent->sim_speed > agent->reward_coefs[REWARD_COEF_GOAL_SPEED];
+        && (env->replay_single_goal ? agent->sim_speed >= agent->reward_coefs[REWARD_COEF_GOAL_SPEED]
+                                   : agent->sim_speed > agent->reward_coefs[REWARD_COEF_GOAL_SPEED]);
     if (agent->current_goal_idx < agent->goal_count && distance_to_goal < agent->reward_coefs[REWARD_COEF_GOAL_RADIUS]
-        && goal_z_dist < Z_BUFFER && !final_goal_too_fast) {
+        && (env->replay_single_goal || goal_z_dist < Z_BUFFER) && !final_goal_too_fast) {
         agent->metrics_array[REACHED_GOAL_IDX] = 1.0f;
         agent_log->num_goals_reached += 1;
         agent->current_goal_idx++;
@@ -5047,7 +5066,7 @@ static void restore_goal_reached_at_reset(Agent *agent, Log *agent_log) {
 
 void c_reset(Drive *env) {
     env->autoreset_pending = 0;
-    env->episode_end_timestep = env->scenario_length;
+    env->episode_end_timestep = env->scenario_length - (env->replay_single_goal ? 1 : 0);
     if (env->first_reset_pending) {
         env->first_reset_pending = 0;
         // first episode after creation ends early so sub-envs do not run their episodes in lockstep
@@ -5242,6 +5261,11 @@ void c_step(Drive *env) {
         }
         compute_metrics(env, agent_idx, i);
         compute_rewards(env, i);
+        if (env->replay_single_goal && env->agents[agent_idx].metrics_array[REACHED_GOAL_IDX] > 0.0f) {
+            env->agents[agent_idx].removed = 1;
+            env->agents[agent_idx].stopped = 1;
+            invalidate_agent(&env->agents[agent_idx]);
+        }
     }
 
     // Masks describe the next action's eligibility; terminal rewards belong to the previous action.
@@ -5255,7 +5279,8 @@ void c_step(Drive *env) {
         }
     }
     bool early_reset = env->termination_mode == 1
-        && (float) inactive_count / (float) env->active_agent_count > env->inactive_agent_threshold;
+        && (env->replay_single_goal ? inactive_count == env->active_agent_count
+                                   : (float) inactive_count / (float) env->active_agent_count > env->inactive_agent_threshold);
     if (env->timestep == env->episode_end_timestep || early_reset) {
         for (int i = 0; i < env->active_agent_count; i++) {
             env->truncations[i] = 1;

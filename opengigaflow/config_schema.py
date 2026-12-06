@@ -238,6 +238,7 @@ class DriveEnvConfig:
     goal_radius: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT)
     goal_speed: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT)
     goal_reach_requires_speed: bool = MISSING
+    replay_single_goal: bool = MISSING
     num_goals: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
     min_goal_spacing: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT)
     max_goal_spacing: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT)
@@ -625,6 +626,11 @@ def _validate_cross_field_constraints(config, context):
         _raise_config_error(context, "env.reward_randomization", "requires env.reward_conditioning")
     if env["goal_source"] in ("gt", "gt_map") and env["simulation_mode"] != "replay":
         _raise_config_error(context, "env.goal_source", f"'{env['goal_source']}' is only supported in replay mode")
+    if env["replay_single_goal"] and (
+        env["simulation_mode"] != "replay" or env["control_mode"] != "multi_policy_train"
+        or env["goal_source"] != "gt" or env["num_goals"] != 1 or env["stagger_first_episode"]
+    ):
+        _raise_config_error(context, "env.replay_single_goal", "requires multi_policy_train replay, one gt goal and no stagger_first_episode")
     if env["stagger_first_episode"] and env["init_step"] + env["init_step_min_horizon"] > env["scenario_length"]:
         _raise_config_error(
             context,
