@@ -530,9 +530,8 @@ static inline float compute_log_yaw_rate(Agent *agent, int timestep, float dt) {
     return 0.0f;
 }
 
-static void init_dynamics_state_from_log(Drive *env, Agent *agent) {
+static void init_dynamics_state_from_log(Drive *env, Agent *agent, int step) {
     // a mid-motion spawn starts from the logged accel and steering; log frames are log_dt apart, not dt
-    int step = env->init_step;
     if (step >= agent->trajectory_size) {
         step = agent->trajectory_size - 1;
     }
@@ -1052,9 +1051,9 @@ static bool uses_womd_roles(const Drive *env) {
     return env->control_mode == CONTROL_MODE_MULTI_POLICY_TRAIN || env->control_mode == CONTROL_MODE_HUMAN_REPLAY;
 }
 
-static void generate_new_goals_from_log(Drive *env, Agent *agent) {
+static void generate_new_goals_from_log(Drive *env, Agent *agent, int start_frame) {
     // GT: logged points without a lane; GT_MAP: snapped onto a co-directional lane, hiding the expert's exact pose
-    int start = env->init_step > 0 ? env->init_step : 0;
+    int start = start_frame > 0 ? start_frame : 0;
     int last = agent->trajectory_size - 1;
     if (uses_womd_roles(env)) {
         while (last > start && agent->log_valid[last] != 1) {
@@ -2045,7 +2044,8 @@ static void add_log(Drive *env) {
     Log episode_log = {0};
     for (int i = 0; i < env->active_agent_count; i++) {
         Agent *agent = &env->agents[env->active_agent_indices[i]];
-        if (agent->is_blind_partner || agent->is_phantom_braker) {
+        if (agent->is_blind_partner || agent->is_phantom_braker
+            || (uses_womd_roles(env) && !agent->sim_valid && !agent->removed)) {
             continue;
         }
         int offroad = env->logs[i].offroad_rate;
@@ -3118,7 +3118,7 @@ static void set_start_position(Drive *env) {
         reset_agent_state(agent);
         generate_reward_coefs(env, agent);
         if (env->simulation_mode == SIMULATION_MODE_REPLAY && is_active) {
-            init_dynamics_state_from_log(env, agent);
+            init_dynamics_state_from_log(env, agent, env->init_step);
         }
     }
 }
@@ -3527,8 +3527,13 @@ int init(Drive *env) {
 
     for (int i = 0; i < env->active_agent_count; i++) {
         Agent *agent = &env->agents[env->active_agent_indices[i]];
+        if (uses_womd_roles(env) && !agent->sim_valid) {
+            agent->goal_count = 0;
+            agent->current_goal_idx = 0;
+            continue;
+        }
         if (env->goal_source == GOAL_SOURCE_GT || env->goal_source == GOAL_SOURCE_GT_MAP) {
-            generate_new_goals_from_log(env, agent);
+            generate_new_goals_from_log(env, agent, env->init_step);
         } else if (env->goal_source == GOAL_SOURCE_MAP) {
             generate_new_goals_from_map(env, agent);
         } else if (env->goal_source == GOAL_SOURCE_ROUTE) {
@@ -4869,6 +4874,9 @@ static void compute_observations(Drive *env) {
         float *obs = &env->observations[i * obs_per_agent];
         int agent_idx = env->active_agent_indices[i];
         Agent *ego = &env->agents[agent_idx];
+        if (uses_womd_roles(env) && !ego->sim_valid) {
+            continue;
+        }
         int partner_count = 0;
         int lane_count = 0;
         int boundary_count = 0;
@@ -5022,7 +5030,8 @@ static void apply_pose_noise(Drive *env, Agent *agent) {
 static void update_rollout_masks(Drive *env) {
     for (int i = 0; i < env->active_agent_count; i++) {
         Agent *a = &env->agents[env->active_agent_indices[i]];
-        env->masks[i] = !(a->stopped || a->removed || a->is_blind_partner || a->is_phantom_braker);
+        env->masks[i] = (!uses_womd_roles(env) || a->sim_valid)
+            && !(a->stopped || a->removed || a->is_blind_partner || a->is_phantom_braker);
     }
 }
 
@@ -5117,12 +5126,17 @@ void c_reset(Drive *env) {
         reset_agent_state(agent);
         sample_erratic_flags(env, agent);
         generate_reward_coefs(env, agent);
+        if (uses_womd_roles(env) && !agent->sim_valid) {
+            agent->goal_count = 0;
+            agent->current_goal_idx = 0;
+            continue;
+        }
         if (agent->sim_valid == 1) {
-            init_dynamics_state_from_log(env, agent);
+            init_dynamics_state_from_log(env, agent, env->init_step);
         }
 
         if (env->goal_source == GOAL_SOURCE_GT || env->goal_source == GOAL_SOURCE_GT_MAP) {
-            generate_new_goals_from_log(env, agent);
+            generate_new_goals_from_log(env, agent, env->init_step);
         } else {
             generate_new_goals_from_route(env, agent);
         }
@@ -5131,6 +5145,16 @@ void c_reset(Drive *env) {
     }
     update_rollout_masks(env);
     compute_observations(env);
+}
+
+static void activate_logged_policy_agent(Drive *env, Agent *agent) {
+    int step = env->timestep;
+    load_pose_from_log(agent, step);
+    agent->sim_vx = agent->log_velocity_x[step];
+    agent->sim_vy = agent->log_velocity_y[step];
+    update_agent_speed(agent);
+    init_dynamics_state_from_log(env, agent, step);
+    generate_new_goals_from_log(env, agent, step);
 }
 
 void c_step(Drive *env) {
@@ -5147,6 +5171,8 @@ void c_step(Drive *env) {
     }
 
     env->timestep++;
+    unsigned char policy_started[env->active_agent_count];
+    memset(policy_started, 0, sizeof(policy_started));
 
     for (int i = 0; i < env->expert_static_agent_count; i++) {
         move_expert(env, env->expert_static_agent_indices[i]);
@@ -5164,9 +5190,20 @@ void c_step(Drive *env) {
     }
     move_scripted_pedestrians(env);
     for (int i = 0; i < env->active_agent_count; i++) {
-        env->logs[i].episode_length += 1;
         int agent_idx = env->active_agent_indices[i];
         Agent *agent = &env->agents[agent_idx];
+        if (uses_womd_roles(env) && agent->controller == CONTROLLER_POLICY && !agent->sim_valid && !agent->removed) {
+            if (env->timestep >= agent->trajectory_size || agent->log_valid[env->timestep] != 1) {
+                continue;
+            }
+            // The incoming action belongs to the waiting observation; control starts next step.
+            activate_logged_policy_agent(env, agent);
+            compute_metrics(env, agent_idx, i);
+            restore_goal_reached_at_reset(agent, &env->logs[i]);
+            policy_started[i] = 1;
+            continue;
+        }
+        env->logs[i].episode_length += 1;
         if (agent->controller == CONTROLLER_POLICY) {
             move_dynamics(env, i, agent_idx);
             if (!agent->stopped && !agent->removed && (env->pose_noise_xy_m > 0.0f || env->pose_noise_yaw_rad > 0.0f)
@@ -5187,6 +5224,9 @@ void c_step(Drive *env) {
         int agent_idx = (j < env->active_agent_count) ? env->active_agent_indices[j]
                                                       : env->static_agent_indices[j - env->active_agent_count];
         Agent *agent = &env->agents[agent_idx];
+        if (uses_womd_roles(env) && !agent->sim_valid) {
+            continue;
+        }
         if (agent->sim_speed < AGENT_STOPPED_SPEED_THRESHOLD) {
             agent->seconds_stopped += env->dt;
         } else {
@@ -5196,7 +5236,8 @@ void c_step(Drive *env) {
 
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
-        if (env->agents[agent_idx].stopped || env->agents[agent_idx].removed) {
+        if (policy_started[i] || (uses_womd_roles(env) && !env->agents[agent_idx].sim_valid)
+            || env->agents[agent_idx].stopped || env->agents[agent_idx].removed) {
             continue;
         }
         compute_metrics(env, agent_idx, i);
