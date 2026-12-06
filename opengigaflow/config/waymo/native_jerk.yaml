@@ -6,5 +6,10 @@ env:
   dt: 0.1
   reward_conditioning: true
   non_sdc_controller: replay
+  collision_behavior: ignore
+  offroad_behavior: ignore
+  traffic_light_behavior: ignore
+  stop_sign_behavior: ignore
+  termination_mode: false
 policy:
   action_type: continuous
