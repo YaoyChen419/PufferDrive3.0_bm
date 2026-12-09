@@ -1727,13 +1727,14 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     step_base = int(replay.step_ids.max().item()) + 1 if args.num_steps > 1 and start_round else -1
     collector.reset(config["train"]["seed"], step_base=step_base)
     profile = monitor.profile
+    log_interval_seconds = config["fastdsac"].get("log_interval_seconds", FASTDSAC_LOG_INTERVAL_SECONDS)
     for round_index in range(start_round, stop_round + 1):
         if collector.device.type == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
 
         global_step = round_index - 1
         should_log = round_index > start_round and (
-            round_index == stop_round or time.time() > monitor.last_log_time + FASTDSAC_LOG_INTERVAL_SECONDS
+            round_index == stop_round or time.time() > monitor.last_log_time + log_interval_seconds
         )
         action_moments = None
         action_count = 0
@@ -1979,7 +1980,7 @@ def train_fastdsac(args, logger=None):
             if key in width_fields:
                 width_source[key] = "checkpoint settings" if key in saved_settings else "checkpoint weights"
         for key, value in saved_config.items():
-            if key in ("checkpoint_format", "per", *network_fields) or key not in fastdsac_config:
+            if key in ("checkpoint_format", "log_interval_seconds", "per", *network_fields) or key not in fastdsac_config:
                 continue
             current = fastdsac_config[key]
             saved_value = value
@@ -1997,7 +1998,7 @@ def train_fastdsac(args, logger=None):
             if current != value and (current != default_config["per"][key] or f"fastdsac.per.{key}" in explicit):
                 raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.per.{key} setting")
             fastdsac_config["per"][key] = value
-        for key in fastdsac_config.keys() - saved_config.keys() - set(network_fields):
+        for key in fastdsac_config.keys() - saved_config.keys() - set(network_fields) - {"log_interval_seconds"}:
             if fastdsac_config[key] != default_config[key]:
                 raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.{key} setting")
         fastdsac_config["backbone_layer_norm"] = state["model"]["config"]["policy"]["backbone_layer_norm"]

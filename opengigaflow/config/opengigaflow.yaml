@@ -403,6 +403,7 @@ fastdsac:
   compact_heads: false  # true uses 1-layer Actor/Critic heads instead of 3-layer heads on top of DriveBackbone
   backbone_layer_norm: true
   checkpoint_format: full
+  log_interval_seconds: 2.0  # Minimum wall-clock seconds between FastDSAC logging/diagnostic rounds.
   # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
   # Resume uses the saved budget. The learner rounds up to a full collection round.
   total_timesteps: null
