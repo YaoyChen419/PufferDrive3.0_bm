@@ -90,6 +90,7 @@ UNCHARTED_WINDOW_SUM_METRICS = {"n", "total_distance_travelled", "total_infracti
 FLOPS_PER_TFLOP = 1e12
 ENV_NAME = "opengigaflow"
 LOG_INTERVAL_SECONDS = 0.25
+FASTDSAC_LOG_INTERVAL_SECONDS = 2.0
 MAX_DASHBOARD_USER_STATS = 30
 LABEL_COLOR = "[cyan]"
 UNIT_COLOR = "[dim default]"
@@ -1732,7 +1733,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
 
         global_step = round_index - 1
         should_log = round_index > start_round and (
-            round_index == stop_round or time.time() > monitor.last_log_time + LOG_INTERVAL_SECONDS
+            round_index == stop_round or time.time() > monitor.last_log_time + FASTDSAC_LOG_INTERVAL_SECONDS
         )
         action_moments = None
         action_count = 0

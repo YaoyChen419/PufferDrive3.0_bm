@@ -1642,8 +1642,9 @@ def build_fastdsac(
             dq_da_detached = dq_da.detach().float()
             saturation["dq_da_norm"] = dq_da_detached.norm()
             if dq_da_detached.shape[-1] == 2:
+                dq_da_per_sample = dq_da_detached * new_actions.shape[0]
                 saturation["dq_da_long_abs_mean"], saturation["dq_da_lat_abs_mean"] = (
-                    dq_da_detached.abs().mean(dim=0).unbind()
+                    dq_da_per_sample.abs().mean(dim=0).unbind()
                 )
         actor_optimizer.zero_grad(set_to_none=True)
         alpha_optimizer.zero_grad(set_to_none=True)
