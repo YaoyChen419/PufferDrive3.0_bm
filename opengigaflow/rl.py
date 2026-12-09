@@ -1824,7 +1824,12 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                 if logs is not None:
                     stats["losses"] = logs
                     profile("train_misc", global_step)
-            learner.step_schedulers()
+                if updates:
+                    learner.step_schedulers(
+                        critic=True,
+                        actor=stats["actor_updates"] > 0,
+                        alpha=stats["alpha_updates"] > 0,
+                    )
             if events is not None:
                 events[2].record(timing_stream)
                 monitor.round_events.append(events)
@@ -1846,6 +1851,23 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
             monitor.report(round_index, stats, should_log=should_log, action_metrics=action_metrics)
             if round_index < stop_round and round_index % config["train"]["checkpoint_interval"] == 0:
                 save_fastdsac_checkpoint(config, learner, replay, round_index, stats, monitor)
+
+
+def summarize_fastdsac_budget(learner_args, num_agents):
+    """Compute per-round replay ratio, total capacity, and warmup agent-steps."""
+    if learner_args.utd is not None:
+        expected_updates_per_round = learner_args.utd * num_agents / learner_args.batch_size
+    else:
+        expected_updates_per_round = float(learner_args.num_updates)
+    effective_replay_ratio = (
+        expected_updates_per_round * learner_args.batch_size / num_agents if num_agents > 0 else 0.0
+    )
+    return {
+        "expected_updates_per_round": expected_updates_per_round,
+        "effective_replay_ratio": effective_replay_ratio,
+        "total_replay_capacity": num_agents * learner_args.buffer_size,
+        "warmup_agent_steps": (learner_args.learning_starts + 1) * num_agents,
+    }
 
 
 def resolve_fastdsac_settings(config, defaults):
@@ -1875,7 +1897,7 @@ def resolve_fastdsac_settings(config, defaults):
     for name, field in (("min", "std_min"), ("max", "std_max"), ("init", "log_std_init")):
         key = f"log_std_{name}"
         settings[field] = config[key] if config[f"{key}_by_action"] is None else config[f"{key}_by_action"]
-    settings["policy_noise"] = config["policy_noise"]
+    settings["policy_noise"] = None if config["policy_noise"] in (None, 0, 0.0) else config["policy_noise"]
     for key, field in (("target_tau", "tau"), ("critic_lr", "critic_learning_rate"), ("alpha_lr", "alpha_lr")):
         if config[key] is not None:
             settings[field] = config[key]
@@ -1959,9 +1981,15 @@ def train_fastdsac(args, logger=None):
             if key in ("checkpoint_format", "per", *network_fields) or key not in fastdsac_config:
                 continue
             current = fastdsac_config[key]
-            if current != value and (current != default_config[key] or f"fastdsac.{key}" in explicit):
+            saved_value = value
+            default_value = default_config[key]
+            if key == "policy_noise":
+                current = None if current in (None, 0, 0.0) else current
+                saved_value = None if saved_value in (None, 0, 0.0) else saved_value
+                default_value = None if default_value in (None, 0, 0.0) else default_value
+            if current != saved_value and (current != default_value or f"fastdsac.{key}" in explicit):
                 raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.{key} setting")
-            fastdsac_config[key] = value
+            fastdsac_config[key] = saved_value
         saved_per = saved_config["per"]
         for key, value in saved_per.items():
             current = fastdsac_config["per"][key]
@@ -2099,6 +2127,24 @@ def train_fastdsac(args, logger=None):
         if resolved["alpha_learning_rate_end"] is None:
             resolved["alpha_learning_rate_end"] = learner_args.actor_learning_rate_end
         resolved["target_entropy"] = learner.target_entropy
+        budget = summarize_fastdsac_budget(learner_args, vecenv.num_agents)
+        resolved["budget"] = budget
+        print(
+            "FastDSAC budget: "
+            f"effective_replay_ratio={budget['effective_replay_ratio']:.3f}x, "
+            f"expected_updates_per_round={budget['expected_updates_per_round']:.2f}, "
+            f"total_replay_capacity={budget['total_replay_capacity']:,}, "
+            f"warmup_agent_steps={budget['warmup_agent_steps']:,}"
+        )
+        if budget["effective_replay_ratio"] < 1.0:
+            print(
+                f"WARNING: FastDSAC effective_replay_ratio={budget['effective_replay_ratio']:.3f}x < 1.0 "
+                f"(num_agents={vecenv.num_agents}, batch_size={learner_args.batch_size}, "
+                f"expected_updates_per_round={budget['expected_updates_per_round']:.2f}). "
+                "Most transitions will be overwritten before being trained once. "
+                "Lower vec.num_envs / env.num_agents or set fastdsac.utd >= 1.0.",
+                file=sys.stderr,
+            )
         print("Resolved FastDSAC config:", json.dumps(resolved, sort_keys=True))
         logger.log_config({"resolved_fastdsac_args": resolved})
         monitor = FastDSACMonitor(args, collector, learner, logger)

@@ -108,7 +108,9 @@ Full checkpoints resume with their saved topology and projection dimensions.
 Set `fastdsac.action_distribution=tanh_gaussian` on a fresh run to use an unbounded latent
 mean and squash the sampled action to `[-1, 1]`. The Actor and Alpha use the corrected
 action log density. The target path still applies mean-centered truncation in latent
-space, then applies tanh with its additional Jacobian correction. Deterministic evaluation
+space when `fastdsac.policy_noise` is positive, then applies tanh with its additional Jacobian correction;
+set `fastdsac.policy_noise=null` (or `0`) to disable target truncation and use the policy's unclipped
+distribution and log density in Bellman targets. Deterministic evaluation
 uses `tanh(mu)`. The default `gaussian` retains the earlier behavior. A full checkpoint
 resumes with its saved action distribution and replay convention.
 
@@ -143,7 +145,12 @@ for longitudinal/lateral overrides. `qf_min`/`qf_max` are aliases for Q mean bou
 `v_min`/`v_max`, and `n_step` is an alias for `num_steps`. PER importance weights
 apply to the Critic. Actor and Alpha importance weighting is not implemented.
 
-The terminal prints the resolved learner parameters, and SwanLab logs the same settings.
+The terminal prints the resolved learner parameters and startup budget summary
+(`effective_replay_ratio`, `total_replay_capacity`, `warmup_agent_steps`, warning if the replay ratio is below `1.0`),
+and SwanLab logs the same settings along with per-axis action-gradient and exploration diagnostics
+(`dq_da_long_abs_mean`, `dq_da_lat_abs_mean`, `std_long_mean`, `std_lat_mean`, `log_alpha`).
+LR schedulers only step after warmup once updates begin.
+For a ready-to-run single-GPU RTX 4090 (24GB/48GB) baseline, see `scripts/cluster_configs/fastdsac_drive_base.yaml`.
 The UTD logs distinguish valid insertions, nominal agent slots, sampled transitions, and actual
 updates. `fastdsac/utd/actual` refers to the reported collection round.
 A full checkpoint saves update credit and counts with the replay, optimizers and networks.

@@ -1,0 +1,43 @@
+# Single-GPU FastDSAC Drive baseline (sized for RTX 4090 24GB; ~10-13 GiB peak VRAM).
+# On RTX 4090 48GB, you can raise fastdsac.buffer_size to 512 (2.1M transitions) or 1024 (4.2M transitions),
+# or scale vec.num_envs to 8 with fastdsac.buffer_size: 512.
+#
+# Usage: pass key=value overrides to `opengigaflow train` or via submit_cluster.py.
+
+fastdsac.enabled: true
+
+# Moderate collection parallelism so off-policy updates keep a healthy replay ratio (>= 2.0x)
+# and replay buffer holds >= 1M transitions on a 24GB GPU (4 * 1024 = 4,096 agents/round).
+vec.num_envs: 4
+env.num_agents: 1024
+
+# Replay capacity: 4,096 * 256 = 1,048,576 transitions (~4.7 GiB in float16).
+# Warmup: (16 + 1) * 4,096 = 69,632 agent-steps before updates start.
+fastdsac.buffer_size: 256
+fastdsac.learning_starts: 16
+fastdsac.batch_size: 4096
+fastdsac.utd: 2.0
+
+# Critic architecture: decorrelated twin backbones + aligned feature-action projections.
+fastdsac.critic_backbone: independent
+fastdsac.critic_obs_embed_dim: 512
+fastdsac.critic_action_embed_dim: 128
+
+# Optimizer decay: matrix weights aligned with PPO; scalar log_alpha and 1D/LayerNorm params use 0.0.
+fastdsac.weight_decay: 0.01
+fastdsac.alpha_weight_decay: 0.0
+
+# Disable target truncation noise (null) to avoid the +13.82 target log_prob offset on Drive's small return scale.
+# Set to 0.001 to ablate against the original robotics FastDSAC target smoothing.
+fastdsac.policy_noise: null
+
+# Drive return scale & temporal horizon calibration.
+fastdsac.gamma: 0.99
+fastdsac.target_tau: 0.005
+fastdsac.num_steps: 3
+fastdsac.reward_scale: 5.0
+fastdsac.v_min: -50.0
+fastdsac.v_max: 50.0
+
+train.total_timesteps: 200_000_000
+train.checkpoint_interval: 500

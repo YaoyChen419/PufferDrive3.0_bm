@@ -416,7 +416,7 @@ fastdsac:
   log_std_min: -5.0
   log_std_max: 0.0
   log_std_init: -2.0
-  policy_noise: 0.001  # Mean-centered target action radius.
+  policy_noise: 0.001  # Mean-centered target action radius; null or 0 disables target truncation.
   v_min: -250.0  # Lower bound of the Critic Q mean.
   v_max: 250.0  # Upper bound of the Critic Q mean.
   # Null uses the legacy settings unless a target UTD is supplied.

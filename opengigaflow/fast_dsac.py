@@ -270,6 +270,8 @@ class Actor(nn.Module):
         if self.squashed:
             log_std = log_std.float()
         std = torch.clamp(log_std, self.std_min, self.std_max).exp()
+        if saturation is not None and std.shape[-1] == 2:
+            saturation["std_long_mean"], saturation["std_lat_mean"] = std.detach().float().mean(dim=0).unbind()
         return mu, std
 
     def forward(
@@ -390,8 +392,8 @@ class BaseArgs:
     std_max: float | list[float] = 0.4
     log_std_init: float | list[float] = 0.0
 
-    # Mean-centered truncation radius used by FastDSAC
-    policy_noise: float = 0.001
+    # Mean-centered truncation radius used by FastDSAC (None or 0 disables target truncation)
+    policy_noise: float | None = 0.001
 
     use_nact: bool = True
     target_entropy: float | None = None
@@ -411,6 +413,10 @@ class BaseArgs:
     def __post_init__(self):
         self.critic_obs_embed_dim = 0 if self.critic_obs_embed_dim is None else int(self.critic_obs_embed_dim)
         self.critic_action_embed_dim = 0 if self.critic_action_embed_dim is None else int(self.critic_action_embed_dim)
+        if self.policy_noise is not None:
+            if self.policy_noise < 0:
+                raise ValueError("policy_noise must be nonnegative")
+            self.policy_noise = None if self.policy_noise == 0 else float(self.policy_noise)
 
     # Normalization and optimization options
     obs_normalization: bool = True
@@ -1422,14 +1428,15 @@ def build_fastdsac(
     actor_clip = args.max_grad_norm if args.actor_max_grad_norm is None else args.actor_max_grad_norm
     critic_clip = args.max_grad_norm if args.critic_max_grad_norm is None else args.critic_max_grad_norm
     alpha_clip = args.max_grad_norm if args.alpha_max_grad_norm is None else args.alpha_max_grad_norm
+    scheduler_rounds = max(1, args.total_rounds - args.learning_starts - 1)
     q_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         q_optimizer,
-        T_max=args.total_rounds,
+        T_max=scheduler_rounds,
         eta_min=torch.tensor(args.critic_learning_rate_end, device=device),
     )
     actor_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         actor_optimizer,
-        T_max=args.total_rounds,
+        T_max=scheduler_rounds,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
     alpha_learning_rate_end = args.alpha_learning_rate_end
@@ -1437,7 +1444,7 @@ def build_fastdsac(
         alpha_learning_rate_end = args.actor_learning_rate_end
     alpha_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         alpha_optimizer,
-        T_max=args.total_rounds,
+        T_max=scheduler_rounds,
         eta_min=torch.tensor(alpha_learning_rate_end, device=device),
     )
     policy_noise = args.policy_noise
@@ -1632,7 +1639,12 @@ def build_fastdsac(
             entropy = -new_log_prob.mean()
         if log_actor:
             dq_da, = torch.autograd.grad(qf_value.float().mean(), new_actions, retain_graph=True)
-            saturation["dq_da_norm"] = dq_da.detach().float().norm()
+            dq_da_detached = dq_da.detach().float()
+            saturation["dq_da_norm"] = dq_da_detached.norm()
+            if dq_da_detached.shape[-1] == 2:
+                saturation["dq_da_long_abs_mean"], saturation["dq_da_lat_abs_mean"] = (
+                    dq_da_detached.abs().mean(dim=0).unbind()
+                )
         actor_optimizer.zero_grad(set_to_none=True)
         alpha_optimizer.zero_grad(set_to_none=True)
         scaler.scale(total_loss).backward()
@@ -1746,6 +1758,7 @@ def build_fastdsac(
             entropy_term = -bootstrap_discount * entropy_cost
             logs_dict.update({
                 "alpha": alpha,
+                "log_alpha": log_alpha.detach(),
                 "bootstrap_fraction": bootstrap_count / bootstrap.numel(),
                 "target_log_prob": next_log_prob.masked_fill(no_bootstrap, 0).sum() / count,
                 "target_entropy_term": entropy_term.sum() / count,
@@ -1766,10 +1779,12 @@ def build_fastdsac(
             soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 
-    def step_schedulers():
-        actor_scheduler.step()
-        q_scheduler.step()
-        if args.auto_alpha:
+    def step_schedulers(*, critic=True, actor=True, alpha=True):
+        if actor:
+            actor_scheduler.step()
+        if critic:
+            q_scheduler.step()
+        if alpha and args.auto_alpha:
             alpha_scheduler.step()
 
     return SimpleNamespace(

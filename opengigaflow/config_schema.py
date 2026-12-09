@@ -456,7 +456,7 @@ class FastDSACConfig:
     log_std_min: float = -5.0
     log_std_max: float = 0.0
     log_std_init: float = -2.0
-    policy_noise: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.001)
+    policy_noise: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.001)
     v_min: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=-250.0)
     v_max: float = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=250.0)
     utd: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
