@@ -1634,7 +1634,7 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
 def restore_fastdsac_checkpoint(state, learner, replay, args):
     from dataclasses import asdict
 
-    from opengigaflow.fast_dsac import BaseArgs
+    from opengigaflow.fast_dsac import BaseArgs, upgrade_legacy_optimizer_state
 
     model = state["model"]
     learner_args = asdict(learner.args)
@@ -1661,7 +1661,15 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
     with torch.no_grad():
         learner.log_alpha.copy_(model["log_alpha"])
 
+    legacy_parameters = {
+        "actor_optimizer": learner.actor.parameters, "q_optimizer": learner.qnet.parameters,
+        "alpha_optimizer": lambda: [learner.log_alpha],
+    }
     for name, optimizer_state in state["optimizers"].items():
+        # Pre-grouping checkpoints stored a single AdamW group per optimizer.
+        optimizer_state = upgrade_legacy_optimizer_state(
+            getattr(learner, name), optimizer_state, legacy_parameters[name]()
+        )
         for group in optimizer_state["param_groups"]:
             for key in ("lr", "initial_lr"):
                 if isinstance(group.get(key), torch.Tensor):
@@ -1669,9 +1677,13 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
         getattr(learner, name).load_state_dict(optimizer_state)
 
     for name, scheduler_state in state["schedulers"].items():
+        num_groups = len(getattr(learner, name).optimizer.param_groups)
         for key in ("base_lrs", "_last_lr"):
+            values = scheduler_state[key]
+            if len(values) == 1 and num_groups > 1:
+                values = values * num_groups
             scheduler_state[key] = [
-                value.to(learner.device) if isinstance(value, torch.Tensor) else value for value in scheduler_state[key]
+                value.to(learner.device).clone() if isinstance(value, torch.Tensor) else value for value in values
             ]
         if isinstance(scheduler_state["eta_min"], torch.Tensor):
             scheduler_state["eta_min"] = scheduler_state["eta_min"].to(learner.device)
@@ -1847,10 +1859,12 @@ def resolve_fastdsac_settings(config, defaults):
         "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",
         "actor_update_interval", "alpha_update_interval", "target_update_interval",
         "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "reward_scale", "sigma_ema_decay",
-        "action_distribution", "critic_backbone", "weight_decay",
+        "action_distribution", "critic_backbone", "compact_heads", "weight_decay",
     ):
         if config[field] is not None:
             settings[field] = config[field]
+    for field in ("critic_obs_embed_dim", "critic_action_embed_dim"):
+        settings[field] = 0 if config[field] is None else config[field]
     for first, alias, field in (
         ("num_steps", "n_step", "num_steps"), ("v_min", "qf_min", "v_min"), ("v_max", "qf_max", "v_max"),
         ("actor_learning_rate", "actor_lr", "actor_learning_rate"),
@@ -1886,7 +1900,7 @@ def resolve_fastdsac_settings(config, defaults):
 def train_fastdsac(args, logger=None):
     from dataclasses import asdict, replace
 
-    from opengigaflow.fast_dsac import BaseArgs, FastDSACReplay, PrioritizedFastDSACReplay
+    from opengigaflow.fast_dsac import BaseArgs, FastDSACReplay, PrioritizedFastDSACReplay, resolve_weight_decay
 
     args = normalize_opengigaflow_config(args, "FastDSAC training")
     validate_opengigaflow_config(args, "FastDSAC training")
@@ -1918,7 +1932,8 @@ def train_fastdsac(args, logger=None):
             raise opengigaflow.APIUsageError(f"Not a supported FastDSAC trainer state: {resume_path}")
 
     width_fields = ("actor_hidden_dim", "critic_hidden_dim")
-    network_fields = (*width_fields, "critic_backbone")
+    embed_fields = ("critic_obs_embed_dim", "critic_action_embed_dim")
+    network_fields = (*width_fields, *embed_fields, "critic_backbone", "compact_heads")
     explicit = {arg.partition("=")[0].lstrip("+") for arg in sys.argv[1:] if "=" in arg}
     width_source = {key: "CLI" if f"fastdsac.{key}" in explicit else "fastdsac config" for key in width_fields}
     saved_args = None
@@ -1931,7 +1946,11 @@ def train_fastdsac(args, logger=None):
         for key in network_fields:
             saved_value = getattr(saved_args, key)
             current = fastdsac_config[key]
-            if current != saved_value and (current != default_config[key] or f"fastdsac.{key}" in explicit):
+            default_value = default_config[key]
+            if key in embed_fields:
+                current = 0 if current is None else current
+                default_value = 0 if default_value is None else default_value
+            if current != saved_value and (current != default_value or f"fastdsac.{key}" in explicit):
                 raise opengigaflow.APIUsageError(f"FastDSAC resume requires {key}={saved_value} from the checkpoint")
             fastdsac_config[key] = saved_value
             if key in width_fields:
@@ -2070,10 +2089,11 @@ def train_fastdsac(args, logger=None):
             network=drive_torch.describe_fastdsac_network(learner),
         )
         for opt in ("actor", "critic", "alpha"):
-            for name, fallback in (("weight_decay", learner_args.weight_decay), ("max_grad_norm", learner_args.max_grad_norm)):
-                key = f"{opt}_{name}"
-                if resolved[key] is None:
-                    resolved[key] = fallback
+            # Report the decay actually applied to matrix weights (alpha defaults to 0.0, never the shared value).
+            resolved[f"{opt}_weight_decay"] = resolve_weight_decay(learner_args, opt)
+            if resolved[f"{opt}_max_grad_norm"] is None:
+                resolved[f"{opt}_max_grad_norm"] = learner_args.max_grad_norm
+        resolved["no_weight_decay_parameters"] = "bias, LayerNorm/normalization affine and all 1D parameters"
         if resolved["alpha_lr"] is None:
             resolved["alpha_lr"] = learner_args.critic_learning_rate
         if resolved["alpha_learning_rate_end"] is None:

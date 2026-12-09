@@ -96,10 +96,14 @@ Tensor Core measurement at startup. Use bindings compatible with the installed C
 New runs use the FastDSAC head layout with hidden widths `H`, `H // 2` and `H // 4`. The starting
 widths come from `fastdsac.actor_hidden_dim` (512) and `fastdsac.critic_hidden_dim` (1024).
 Each width must be a multiple of 4. Use `fastdsac.actor_hidden_dim=256 fastdsac.critic_hidden_dim=256`
-to reproduce the earlier 256/256 configuration. Checkpoint loading preserves the saved widths.
+to reproduce the earlier 256/256 configuration, or set `fastdsac.compact_heads=true` to use 1-layer
+Actor/Critic heads on top of `DriveBackbone`. Checkpoint loading preserves the saved widths and head layout.
 New FastDSAC runs use `fastdsac.backbone_layer_norm` to configure LayerNorm in the Drive backbones.
 Use `fastdsac.critic_backbone=independent` for a separate Drive backbone per Q network.
-The default `shared` uses one critic backbone for both Q heads. Full checkpoints resume with their saved topology.
+The default `shared` uses one critic backbone for both Q heads. In `FastDSACDriveCritic`,
+`fastdsac.critic_action_embed_dim` (default `128`) and optional `fastdsac.critic_obs_embed_dim` (default `null`)
+add `Linear -> LayerNorm -> GELU` alignment projections before the Q head (`0` or `null` keeps raw dimensions).
+Full checkpoints resume with their saved topology and projection dimensions.
 
 Set `fastdsac.action_distribution=tanh_gaussian` on a fresh run to use an unbounded latent
 mean and squash the sampled action to `[-1, 1]`. The Actor and Alpha use the corrected
@@ -128,6 +132,11 @@ and compare the recorded counts.
 Set `fastdsac.actor_lr`, `fastdsac.critic_lr` and `fastdsac.alpha_lr` independently.
 Each has optional `*_lr_end`, `*_beta1`, `*_beta2`, `*_eps`, `*_weight_decay` and
 `*_max_grad_norm` overrides. An explicit start rate with no end rate stays constant.
+Shared `fastdsac.weight_decay` defaults to `0.01` and applies only to matrix weights (`ndim >= 2`)
+outside normalization layers; biases, normalization affine parameters and all 1D/scalar parameters
+use `0.0` decay, and `fastdsac.alpha_weight_decay` defaults to `0.0` so `log_alpha` is not decayed.
+Resuming legacy single-group checkpoints automatically migrates optimizer and scheduler states to the
+grouped layout.
 The reward scale multiplies the existing transformed rewards, and the default is 1.
 Use `log_std_min_by_action`, `log_std_max_by_action`, and `log_std_init_by_action`
 for longitudinal/lateral overrides. `qf_min`/`qf_max` are aliases for Q mean bounds

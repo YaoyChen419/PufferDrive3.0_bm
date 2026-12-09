@@ -397,6 +397,10 @@ fastdsac:
   actor_hidden_dim: 512
   critic_hidden_dim: 1024
   critic_backbone: shared  # shared or independent per Q network
+  # Optional Drive Critic feature-action alignment projections (Linear -> LayerNorm -> GELU); 0 or null keeps raw dims.
+  critic_obs_embed_dim: null
+  critic_action_embed_dim: 128
+  compact_heads: false  # true uses 1-layer Actor/Critic heads instead of 3-layer heads on top of DriveBackbone
   backbone_layer_norm: true
   checkpoint_format: full
   # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
@@ -447,7 +451,9 @@ fastdsac:
   actor_beta1: null
   actor_beta2: null
   actor_eps: null
-  weight_decay: null  # Shared AdamW decay, overridden by optimizer-specific values.
+  # Shared AdamW decay for actor/critic matrix weights (aligned with PPO adam_weight_decay instead of the
+  # robotics default 0.1). Bias, LayerNorm and other 1D parameters are never decayed.
+  weight_decay: 0.01
   actor_weight_decay: null
   critic_beta1: null
   critic_beta2: null
@@ -456,7 +462,7 @@ fastdsac:
   alpha_beta1: null
   alpha_beta2: null
   alpha_eps: null
-  alpha_weight_decay: null
+  alpha_weight_decay: 0.0  # Never decay the scalar temperature log_alpha (null also resolves to 0.0).
   log_std_min_by_action: null
   log_std_max_by_action: null
   log_std_init_by_action: null

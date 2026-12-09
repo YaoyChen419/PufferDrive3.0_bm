@@ -435,22 +435,49 @@ class FastDSACDriveActor(nn.Module):
         return self.backbone.pool_slot_counts(observations)
 
 
+def _functional_call_detached(module, *args, **kwargs):
+    weights = {name: parameter.detach() for name, parameter in module.named_parameters()}
+    return torch.func.functional_call(module, weights, args, kwargs)
+
+
+def build_fastdsac_critic_encoder(in_features, embed_dim, device=None):
+    if not embed_dim:
+        return None
+    return nn.Sequential(
+        opengigaflow.pytorch.layer_init(nn.Linear(in_features, embed_dim)),
+        nn.LayerNorm(embed_dim),
+        nn.GELU(),
+    ).to(device)
+
+
 class FastDSACDriveCritic(nn.Module):
-    def __init__(self, backbone, head, fp32_heads):
+    def __init__(self, backbone, head, fp32_heads, *, action_encoder=None, obs_encoder=None):
         super().__init__()
         self.backbone = backbone
+        self.obs_encoder = obs_encoder
+        self.action_encoder = action_encoder
         self.head = head
         self.fp32_heads = fp32_heads
 
     def forward_features(self, features, actions, *, mean_only=False):
         if self.fp32_heads:
             features, actions = features.float(), actions.float()
-        with torch.autocast(device_type=features.device.type, enabled=False) if self.fp32_heads else contextlib.nullcontext():
+        head_context = (
+            torch.autocast(device_type=features.device.type, enabled=False)
+            if self.fp32_heads
+            else contextlib.nullcontext()
+        )
+        with head_context:
             if mean_only:
-                weights = {name: parameter.detach() for name, parameter in self.head.named_parameters()}
-                return torch.func.functional_call(
-                    self.head, weights, (features, actions), {"mean_only": True}
-                )
+                if self.obs_encoder is not None:
+                    features = _functional_call_detached(self.obs_encoder, features)
+                if self.action_encoder is not None:
+                    actions = _functional_call_detached(self.action_encoder, actions)
+                return _functional_call_detached(self.head, features, actions, mean_only=True)
+            if self.obs_encoder is not None:
+                features = self.obs_encoder(features)
+            if self.action_encoder is not None:
+                actions = self.action_encoder(actions)
             return self.head(features, actions)
 
     def forward(self, observations, actions):
@@ -490,21 +517,47 @@ def fastdsac_matmul_flops(actor, critic, target_critic):
         return forward, backward
 
     def head_flops(head):
+        if head is None:
+            return 0.0
         return opengigaflow.pytorch.FLOPS_PER_MULTIPLY_ADD * sum(
             layer.in_features * layer.out_features for layer in head.modules() if isinstance(layer, nn.Linear)
         )
+
+    def action_encoder_backward_flops(encoder):
+        if encoder is None:
+            return 0.0
+        linear_layers = [layer for layer in encoder.modules() if isinstance(layer, nn.Linear)]
+        if not linear_layers:
+            return 0.0
+        # Replay actions need no input gradient during Critic TD updates, so the first Linear only computes dL/dW.
+        first = opengigaflow.pytorch.FLOPS_PER_MULTIPLY_ADD * linear_layers[0].in_features * linear_layers[0].out_features
+        rest = opengigaflow.pytorch.FLOPS_PER_MULTIPLY_ADD * sum(
+            layer.in_features * layer.out_features for layer in linear_layers[1:]
+        )
+        return first + 2 * rest
 
     def critic_flops(model):
         branches = (model.qnet1, model.qnet2) if isinstance(model, FastDSACIndependentCritic) else (model,)
         forward = backward = policy_forward_backward = 0
         for branch in branches:
             backbone_forward, backbone_backward = backbone_flops(branch.backbone)
+            obs_encoder_forward = head_flops(branch.obs_encoder)
+            action_encoder_forward = head_flops(branch.action_encoder)
             head_forward = head_flops(branch.head)
             q_heads = (branch.head.qnet1, branch.head.qnet2) if hasattr(branch.head, "qnet1") else (branch.head,)
-            forward += backbone_forward + head_forward
-            backward += backbone_backward + 2 * head_forward
+            forward += backbone_forward + obs_encoder_forward + action_encoder_forward + head_forward
+            backward += (
+                backbone_backward
+                + 2 * obs_encoder_forward
+                + action_encoder_backward_flops(branch.action_encoder)
+                + 2 * head_forward
+            )
             mean_head_forward = head_forward - sum(head_flops(q_head.std) for q_head in q_heads)
-            policy_forward_backward += backbone_forward + 2 * mean_head_forward
+            # In policy_values, backbone and obs_encoder carry no grad; action_encoder and mean Q heads run with
+            # detached weights (1x forward + 1x input-grad backward).
+            policy_forward_backward += (
+                backbone_forward + obs_encoder_forward + 2 * (action_encoder_forward + mean_head_forward)
+            )
         return forward, backward, policy_forward_backward
 
     actor_backbone_forward, actor_backbone_backward = backbone_flops(actor.backbone)
@@ -523,6 +576,8 @@ def fastdsac_matmul_flops(actor, critic, target_critic):
 
 def describe_fastdsac_network(learner):
     def describe(module):
+        if module is None:
+            return None
         return {
             "linear_layers": [
                 (name, layer.in_features, layer.out_features)
@@ -531,10 +586,17 @@ def describe_fastdsac_network(learner):
             "parameters": sum(parameter.numel() for parameter in module.parameters()),
         }
 
+    first_branch = learner.qnet.qnet1 if isinstance(learner.qnet, FastDSACIndependentCritic) else learner.qnet
     return {
         "actor_backbone": describe(learner.actor.backbone),
         "actor_head": describe(learner.actor.head),
         "critic": describe(learner.qnet),
+        "critic_obs_encoder": describe(getattr(first_branch, "obs_encoder", None)),
+        "critic_action_encoder": describe(getattr(first_branch, "action_encoder", None)),
+        "compact_heads": bool(learner.args.compact_heads),
+        "critic_backbone": learner.args.critic_backbone,
+        "critic_obs_embed_dim": int(learner.args.critic_obs_embed_dim),
+        "critic_action_embed_dim": int(learner.args.critic_action_embed_dim),
         "target_critic_parameters": sum(parameter.numel() for parameter in learner.qnet_target.parameters()),
     }
 
@@ -571,24 +633,28 @@ def build_fastdsac_drive(env, policy_config, args, device):
     def actor_factory():
         return build_fastdsac_actor(env, policy_config, args, device)
 
-    def critic_factory():
+    def build_critic_branch(head_cls):
         backbone = build_fastdsac_backbone(env, policy_config, device)
-        head = Critic(
-            backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device,
+        obs_encoder = build_fastdsac_critic_encoder(backbone.out_dim, args.critic_obs_embed_dim, device)
+        action_encoder = build_fastdsac_critic_encoder(n_act, args.critic_action_embed_dim, device)
+        head_obs_dim = args.critic_obs_embed_dim or backbone.out_dim
+        head_act_dim = args.critic_action_embed_dim or n_act
+        head = head_cls(
+            head_obs_dim, head_act_dim, args.critic_hidden_dim, args.v_min, args.v_max, device,
             compact_head=args.compact_heads,
         )
-        return FastDSACDriveCritic(backbone, head, fp32_heads)
+        return FastDSACDriveCritic(
+            backbone, head, fp32_heads, action_encoder=action_encoder, obs_encoder=obs_encoder
+        )
+
+    def critic_factory():
+        return build_critic_branch(Critic)
 
     def independent_critic_factory():
-        branches = []
-        for _ in range(2):
-            backbone = build_fastdsac_backbone(env, policy_config, device)
-            head = GaussianQNetwork(
-                backbone.out_dim, n_act, args.critic_hidden_dim, args.v_min, args.v_max, device,
-                compact_head=args.compact_heads,
-            )
-            branches.append(FastDSACDriveCritic(backbone, head, fp32_heads))
-        return FastDSACIndependentCritic(*branches)
+        return FastDSACIndependentCritic(
+            build_critic_branch(GaussianQNetwork),
+            build_critic_branch(GaussianQNetwork),
+        )
 
     critic_factories = {"shared": critic_factory, "independent": independent_critic_factory}
     return build_fastdsac(

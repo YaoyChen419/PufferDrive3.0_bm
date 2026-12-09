@@ -401,10 +401,16 @@ class BaseArgs:
     v_max: float = 250.0
     critic_hidden_dim: int = 1024
     critic_backbone: str = "shared"
+    critic_obs_embed_dim: int = 0
+    critic_action_embed_dim: int = 0
     actor_hidden_dim: int = 512
     compact_heads: bool = False
     use_cdq: bool = True
     bias: float = 0.1
+
+    def __post_init__(self):
+        self.critic_obs_embed_dim = 0 if self.critic_obs_embed_dim is None else int(self.critic_obs_embed_dim)
+        self.critic_action_embed_dim = 0 if self.critic_action_embed_dim is None else int(self.critic_action_embed_dim)
 
     # Normalization and optimization options
     obs_normalization: bool = True
@@ -436,30 +442,136 @@ class BaseArgs:
         if settings.get("target_entropy") == 0.0 and "initial_alpha" not in settings:
             settings["target_entropy"] = None
         if model is not None:
-            shared_keys = ("head.qnet1.net.0.weight", "head.qnet2.net.0.weight")
-            independent_keys = ("qnet1.head.net.0.weight", "qnet2.head.net.0.weight")
-            critic_weights = model.get("critic", {})
-            shared = any(key in critic_weights for key in shared_keys)
-            independent = any(key in critic_weights for key in independent_keys)
-            if shared or independent:
-                topology = "independent" if independent else "shared"
-                if (shared and independent) or settings.get("critic_backbone", topology) != topology:
-                    raise ValueError("FastDSAC checkpoint critic_backbone does not match its critic weights")
-                settings["critic_backbone"] = topology
-            critic_keys = independent_keys if settings.get("critic_backbone") == "independent" else shared_keys
-            for field, section, keys in (
-                ("actor_hidden_dim", "actor", ("head.net.0.weight",)),
-                ("critic_hidden_dim", "critic", critic_keys),
-            ):
-                weights = model.get(section, {})
-                widths = {weights[key].shape[0] for key in keys if key in weights}
-                if len(widths) > 1 or (widths and field in settings and settings[field] not in widths):
-                    raise ValueError(f"FastDSAC checkpoint {field} does not match its {section} weights")
-                if field not in settings:
-                    if not widths:
-                        raise ValueError(f"Cannot recover FastDSAC {field} from checkpoint weights")
-                    settings[field] = widths.pop()
+            _validate_checkpoint_model_settings(settings, model)
         return cls(**settings)
+
+
+def _infer_actor_action_dim(actor_weights):
+    mu_layers = [
+        (int(key.split(".")[2]), tensor.shape[0])
+        for key, tensor in actor_weights.items()
+        if key.startswith("head.fc_mu.") and key.endswith(".weight") and tensor.ndim == 2
+    ]
+    return max(mu_layers)[1] if mu_layers else None
+
+
+def _infer_critic_backbone_dim(critic_weights, actor_weights, branch_prefix):
+    prefix = f"{branch_prefix}backbone.backbone."
+    backbone_layers = [
+        (int(key.removeprefix(prefix).split(".")[0]), tensor.shape[0])
+        for key, tensor in critic_weights.items()
+        if key.startswith(prefix) and key.endswith(".weight") and tensor.ndim == 2
+    ]
+    if backbone_layers:
+        return max(backbone_layers)[1]
+    has_critic_backbone = f"{branch_prefix}backbone.ego_encoder.0.weight" in critic_weights
+    if has_critic_backbone and "head.net.0.weight" in actor_weights:
+        return actor_weights["head.net.0.weight"].shape[1]
+    return None
+
+
+def _validate_checkpoint_compact_heads(settings, actor_weights, critic_weights, q_head_prefixes):
+    deep_markers = ["head.net.2.weight", "head.fc_mu.2.weight", "head.fc_log.2.weight"]
+    for prefix in q_head_prefixes:
+        deep_markers.extend((f"{prefix}net.2.weight", f"{prefix}mu.2.weight", f"{prefix}std.2.weight"))
+    has_deep = any(key in actor_weights or key in critic_weights for key in deep_markers)
+    actor_compact = "head.fc_mu.0.weight" in actor_weights and "head.fc_mu.2.weight" not in actor_weights
+    critic_compact = any(
+        f"{prefix}mu.0.weight" in critic_weights and f"{prefix}mu.2.weight" not in critic_weights
+        for prefix in q_head_prefixes
+    )
+    has_compact = actor_compact or critic_compact
+    if has_deep and has_compact:
+        raise ValueError("FastDSAC checkpoint compact_heads does not match its model weights")
+    if not (has_deep or has_compact):
+        return
+    if "compact_heads" in settings and bool(settings["compact_heads"]) != has_compact:
+        raise ValueError("FastDSAC checkpoint compact_heads does not match its model weights")
+    settings["compact_heads"] = has_compact
+
+
+def _validate_checkpoint_critic_encoder(settings, critic_weights, branch_prefixes, critic_keys, field, submodule):
+    linear_keys = tuple(f"{prefix}{submodule}.0.weight" for prefix in branch_prefixes)
+    norm_keys = tuple(f"{prefix}{submodule}.1.weight" for prefix in branch_prefixes)
+    present_linear = [key for key in linear_keys if key in critic_weights]
+    configured = 0 if settings.get(field) is None else int(settings[field])
+    if not present_linear:
+        has_critic_head = any(key in critic_weights for key in critic_keys)
+        if has_critic_head and field in settings and configured != 0:
+            raise ValueError(f"FastDSAC checkpoint {field} does not match its critic weights")
+        settings[field] = 0 if not has_critic_head and field not in settings else configured if not has_critic_head else 0
+        return None
+    if len(present_linear) != len(linear_keys):
+        raise ValueError(f"FastDSAC checkpoint {field} does not match its critic weights")
+    out_dims = {critic_weights[key].shape[0] for key in linear_keys}
+    in_dims = {critic_weights[key].shape[1] for key in linear_keys}
+    if len(out_dims) != 1 or len(in_dims) != 1:
+        raise ValueError(f"FastDSAC checkpoint {field} does not match its critic weights")
+    embed_dim = out_dims.pop()
+    for norm_key in norm_keys:
+        if norm_key in critic_weights and tuple(critic_weights[norm_key].shape) != (embed_dim,):
+            raise ValueError(f"FastDSAC checkpoint {field} does not match its critic weights")
+    if field in settings and configured != embed_dim:
+        raise ValueError(f"FastDSAC checkpoint {field} does not match its critic weights")
+    settings[field] = embed_dim
+    return in_dims.pop()
+
+
+def _validate_checkpoint_model_settings(settings, model):
+    shared_keys = ("head.qnet1.net.0.weight", "head.qnet2.net.0.weight")
+    independent_keys = ("qnet1.head.net.0.weight", "qnet2.head.net.0.weight")
+    actor_weights = model.get("actor", {})
+    critic_weights = model.get("critic", {})
+    shared = any(key in critic_weights for key in shared_keys)
+    independent = any(key in critic_weights for key in independent_keys)
+    if shared or independent:
+        topology = "independent" if independent else "shared"
+        if (shared and independent) or settings.get("critic_backbone", topology) != topology:
+            raise ValueError("FastDSAC checkpoint critic_backbone does not match its critic weights")
+        settings["critic_backbone"] = topology
+    is_independent = settings.get("critic_backbone") == "independent"
+    critic_keys = independent_keys if is_independent else shared_keys
+    branch_prefixes = ("qnet1.", "qnet2.") if is_independent else ("",)
+    q_head_prefixes = ("qnet1.head.", "qnet2.head.") if is_independent else ("head.qnet1.", "head.qnet2.")
+    for field, section, keys in (
+        ("actor_hidden_dim", "actor", ("head.net.0.weight",)),
+        ("critic_hidden_dim", "critic", critic_keys),
+    ):
+        weights = model.get(section, {})
+        widths = {weights[key].shape[0] for key in keys if key in weights}
+        if len(widths) > 1 or (widths and field in settings and settings[field] not in widths):
+            raise ValueError(f"FastDSAC checkpoint {field} does not match its {section} weights")
+        if field not in settings:
+            if not widths:
+                raise ValueError(f"Cannot recover FastDSAC {field} from checkpoint weights")
+            settings[field] = widths.pop()
+    _validate_checkpoint_compact_heads(settings, actor_weights, critic_weights, q_head_prefixes)
+    obs_encoder_in = _validate_checkpoint_critic_encoder(
+        settings, critic_weights, branch_prefixes, critic_keys, "critic_obs_embed_dim", "obs_encoder"
+    )
+    act_encoder_in = _validate_checkpoint_critic_encoder(
+        settings, critic_weights, branch_prefixes, critic_keys, "critic_action_embed_dim", "action_encoder"
+    )
+    head_in_dims = {critic_weights[key].shape[1] for key in critic_keys if key in critic_weights}
+    if len(head_in_dims) > 1:
+        raise ValueError("FastDSAC checkpoint critic head input width does not match its critic weights")
+    if not head_in_dims:
+        return
+    head_in_dim = head_in_dims.pop()
+    backbone_dim = _infer_critic_backbone_dim(critic_weights, actor_weights, branch_prefixes[0])
+    action_dim = _infer_actor_action_dim(actor_weights)
+    if obs_encoder_in is not None and backbone_dim is not None and obs_encoder_in != backbone_dim:
+        raise ValueError("FastDSAC checkpoint critic_obs_embed_dim input width does not match its backbone")
+    if act_encoder_in is not None and action_dim is not None and act_encoder_in != action_dim:
+        raise ValueError("FastDSAC checkpoint critic_action_embed_dim input width does not match its action space")
+    obs_dim = settings["critic_obs_embed_dim"] or backbone_dim
+    act_dim = settings["critic_action_embed_dim"] or action_dim
+    if obs_dim is not None and act_dim is not None and head_in_dim != obs_dim + act_dim:
+        raise ValueError("FastDSAC checkpoint critic head input width does not match its critic weights")
+    if (settings["critic_obs_embed_dim"] and head_in_dim <= settings["critic_obs_embed_dim"]) or (
+        settings["critic_action_embed_dim"] and head_in_dim <= settings["critic_action_embed_dim"]
+    ):
+        raise ValueError("FastDSAC checkpoint critic head input width does not match its critic weights")
 
 
 class SimpleReplayBuffer(nn.Module):
@@ -1170,6 +1282,69 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
+def resolve_weight_decay(args: BaseArgs, name: str) -> float:
+    """Effective AdamW decay for ``actor``/``critic``/``alpha``; alpha defaults to 0.0."""
+    decay = getattr(args, f"{name}_weight_decay")
+    if decay is not None:
+        return float(decay)
+    return 0.0 if name == "alpha" else float(args.weight_decay)
+
+
+NO_DECAY_MODULES = (nn.LayerNorm, nn.GroupNorm, nn.modules.batchnorm._NormBase)
+
+
+def split_decay_parameters(module: nn.Module, weight_decay: float):
+    """Split module parameters into AdamW groups.
+
+    Only matrix-shaped weights (``ndim >= 2``) outside normalization layers are decayed.
+    Biases, normalization affine parameters and every other 1D/scalar parameter use
+    ``weight_decay=0.0`` so decoupled decay cannot drag log-std biases or LayerNorm gains.
+    The decayed group is always first when it is non-empty.
+    """
+    norm_parameters = {
+        id(parameter)
+        for submodule in module.modules()
+        if isinstance(submodule, NO_DECAY_MODULES)
+        for parameter in submodule.parameters(recurse=False)
+    }
+    decay, no_decay = [], []
+    for parameter in module.parameters():
+        if parameter.ndim >= 2 and id(parameter) not in norm_parameters:
+            decay.append(parameter)
+        else:
+            no_decay.append(parameter)
+    groups = (
+        {"params": decay, "weight_decay": float(weight_decay)},
+        {"params": no_decay, "weight_decay": 0.0},
+    )
+    return [group for group in groups if group["params"]]
+
+
+def upgrade_legacy_optimizer_state(optimizer: optim.Optimizer, state_dict, parameters):
+    """Map a single-group optimizer state (pre parameter grouping) onto grouped parameters.
+
+    ``parameters`` must be the parameter iterable that originally built the single group.
+    Saved hyperparameters are kept, except ``weight_decay`` which follows the new grouping.
+    """
+    saved_groups = state_dict["param_groups"]
+    if len(saved_groups) == len(optimizer.param_groups):
+        return state_dict
+    parameters = list(parameters)
+    if len(saved_groups) != 1 or len(saved_groups[0]["params"]) != len(parameters):
+        raise ValueError("FastDSAC optimizer state does not match the current parameter groups")
+    saved_ids = {id(parameter): index for parameter, index in zip(parameters, saved_groups[0]["params"])}
+    groups = []
+    for group in optimizer.param_groups:
+        upgraded = {
+            key: value.clone() if isinstance(value, torch.Tensor) else value
+            for key, value in saved_groups[0].items()
+        }
+        upgraded["params"] = [saved_ids[id(parameter)] for parameter in group["params"]]
+        upgraded["weight_decay"] = group["weight_decay"]
+        groups.append(upgraded)
+    return {**state_dict, "param_groups": groups}
+
+
 def build_fastdsac(
     args: BaseArgs,
     n_obs: int,
@@ -1221,20 +1396,28 @@ def build_fastdsac(
     )
     target_entropy = -n_act if args.target_entropy is None else args.target_entropy
 
-    def make_optimizer(name, parameters, learning_rate):
-        decay = getattr(args, f"{name}_weight_decay")
+    def make_optimizer(name, groups, learning_rate):
+        # Each group owns its LR tensor so schedulers never alias initial_lr across groups.
+        for group in groups:
+            group["lr"] = torch.tensor(learning_rate, device=device)
         return optim.AdamW(
-            parameters,
+            groups,
             lr=torch.tensor(learning_rate, device=device),
             betas=(getattr(args, f"{name}_beta1"), getattr(args, f"{name}_beta2")),
             eps=getattr(args, f"{name}_eps"),
-            weight_decay=args.weight_decay if decay is None else decay,
         )
 
-    q_optimizer = make_optimizer("critic", qnet.parameters(), args.critic_learning_rate)
-    actor_optimizer = make_optimizer("actor", actor.parameters(), args.actor_learning_rate)
+    q_optimizer = make_optimizer(
+        "critic", split_decay_parameters(qnet, resolve_weight_decay(args, "critic")), args.critic_learning_rate
+    )
+    actor_optimizer = make_optimizer(
+        "actor", split_decay_parameters(actor, resolve_weight_decay(args, "actor")), args.actor_learning_rate
+    )
+    # The scalar temperature is never decayed by default: AdamW would pull log_alpha toward 0 (alpha -> 1).
     alpha_optimizer = make_optimizer(
-        "alpha", [log_alpha], args.critic_learning_rate if args.alpha_lr is None else args.alpha_lr
+        "alpha",
+        [{"params": [log_alpha], "weight_decay": resolve_weight_decay(args, "alpha")}],
+        args.critic_learning_rate if args.alpha_lr is None else args.alpha_lr,
     )
     actor_clip = args.max_grad_norm if args.actor_max_grad_norm is None else args.actor_max_grad_norm
     critic_clip = args.max_grad_norm if args.critic_max_grad_norm is None else args.critic_max_grad_norm
