@@ -474,3 +474,12 @@ fastdsac:
     alpha: 0.4
     beta0: 0.4
     epsilon: 1.0e-6
+  # Critic-only prioritized learning on uniform replay batches (zero sampling overhead).
+  critic_pal_enabled: false
+  critic_pal_alpha: 0.5
+  critic_pal_min_td: 1.0
+  critic_pal_max_weight: 5.0
+  critic_td_filter_enabled: false
+  critic_td_filter_drop_fraction: 0.5
+  critic_td_filter_keep_events: true
+  critic_td_filter_event_reward_threshold: 0.05

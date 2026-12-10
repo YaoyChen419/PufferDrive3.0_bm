@@ -409,6 +409,14 @@ class BaseArgs:
     compact_heads: bool = False
     use_cdq: bool = True
     bias: float = 0.1
+    critic_pal_enabled: bool = False
+    critic_pal_alpha: float = 0.5
+    critic_pal_min_td: float = 1.0
+    critic_pal_max_weight: float = 5.0
+    critic_td_filter_enabled: bool = False
+    critic_td_filter_drop_fraction: float = 0.5
+    critic_td_filter_keep_events: bool = True
+    critic_td_filter_event_reward_threshold: float = 0.05
 
     def __post_init__(self):
         self.critic_obs_embed_dim = 0 if self.critic_obs_embed_dim is None else int(self.critic_obs_embed_dim)
@@ -417,6 +425,16 @@ class BaseArgs:
             if self.policy_noise < 0:
                 raise ValueError("policy_noise must be nonnegative")
             self.policy_noise = None if self.policy_noise == 0 else float(self.policy_noise)
+        if self.critic_pal_alpha < 0:
+            raise ValueError("critic_pal_alpha must be nonnegative")
+        if self.critic_pal_min_td <= 0:
+            raise ValueError("critic_pal_min_td must be positive")
+        if self.critic_pal_max_weight <= 0:
+            raise ValueError("critic_pal_max_weight must be positive")
+        if not (0.0 <= self.critic_td_filter_drop_fraction <= 0.95):
+            raise ValueError("critic_td_filter_drop_fraction must be in [0.0, 0.95]")
+        if self.critic_td_filter_event_reward_threshold < 0:
+            raise ValueError("critic_td_filter_event_reward_threshold must be nonnegative")
 
     # Normalization and optimization options
     obs_normalization: bool = True
@@ -1351,6 +1369,68 @@ def upgrade_legacy_optimizer_state(optimizer: optim.Optimizer, state_dict, param
     return {**state_dict, "param_groups": groups}
 
 
+@torch.no_grad()
+def compute_critic_priority_weights(
+    td1: torch.Tensor,
+    td2: torch.Tensor,
+    qf1_std_detach: torch.Tensor,
+    qf2_std_detach: torch.Tensor,
+    bootstrap: torch.Tensor,
+    raw_rewards: torch.Tensor,
+    args: BaseArgs,
+    per_weights: torch.Tensor | None = None,
+):
+    """Compute scale-invariant TD scores, optional PAL/TD-filter normalized weights, and diagnostics."""
+    mean_std_detach = 0.5 * (qf1_std_detach.float() + qf2_std_detach.float())
+    z = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std_detach + args.bias))
+    td_norm_mean = z.mean()
+    td_norm_p95 = torch.quantile(z, 0.95)
+    ones_scalar = torch.ones((), device=z.device, dtype=torch.float32)
+
+    if not (args.critic_pal_enabled or args.critic_td_filter_enabled):
+        return None, {
+            "critic_td_norm_mean": td_norm_mean,
+            "critic_td_norm_p95": td_norm_p95,
+            "critic_filter_kept_fraction": ones_scalar,
+            "critic_pal_weight_max": ones_scalar,
+        }
+
+    eff_w = torch.ones_like(z)
+    if args.critic_pal_enabled:
+        pal_w = (
+            z.clamp(min=args.critic_pal_min_td)
+            .pow(args.critic_pal_alpha)
+            .clamp(max=args.critic_pal_max_weight)
+        )
+        eff_w = eff_w * pal_w
+
+    if args.critic_td_filter_enabled:
+        thresh = torch.quantile(z, args.critic_td_filter_drop_fraction)
+        keep_mask = z >= thresh
+        if args.critic_td_filter_keep_events:
+            keep_mask = (
+                keep_mask
+                | (bootstrap < 0.5)
+                | (raw_rewards.abs() > args.critic_td_filter_event_reward_threshold)
+            )
+        eff_w = eff_w * keep_mask.to(eff_w.dtype)
+        filter_kept_fraction = keep_mask.float().mean()
+    else:
+        filter_kept_fraction = ones_scalar
+
+    if per_weights is not None:
+        eff_w = eff_w * per_weights.float()
+
+    denom = eff_w.mean().clamp_min(1e-8)
+    norm_w = eff_w / denom
+    return norm_w, {
+        "critic_td_norm_mean": td_norm_mean,
+        "critic_td_norm_p95": td_norm_p95,
+        "critic_filter_kept_fraction": filter_kept_fraction,
+        "critic_pal_weight_max": norm_w.max(),
+    }
+
+
 def build_fastdsac(
     args: BaseArgs,
     n_obs: int,
@@ -1479,7 +1559,7 @@ def build_fastdsac(
         return prev.mul_(1 - tau).add_(tau * cur)
 
 
-    def update_main(data, oldmean_std1, oldmean_std2):
+    def update_main(data, oldmean_std1, oldmean_std2, raw_rewards=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -1493,6 +1573,7 @@ def build_fastdsac(
                 next_critic_observations = next_observations
             actions = data["actions"]
             rewards = data["next"]["rewards"]
+            raw_rewards = rewards if raw_rewards is None else raw_rewards
             dones = data["next"]["dones"].bool()
             truncations = data["next"]["truncations"].bool()
             if args.disable_bootstrap:
@@ -1578,9 +1659,16 @@ def build_fastdsac(
             per_weights = data.get("per_weights", None)
             per_td_errors = None
             if per_weights is not None:
+                per_td_errors = (td1.float().abs() + td2.float().abs()) * 0.5
+            norm_w, priority_metrics = compute_critic_priority_weights(
+                td1, td2, qf1_std_detach, qf2_std_detach, bootstrap, raw_rewards, args, per_weights
+            )
+            if norm_w is not None:
+                qf1_terms = qf1_terms * norm_w
+                qf2_terms = qf2_terms * norm_w
+            elif per_weights is not None:
                 qf1_terms = qf1_terms * per_weights
                 qf2_terms = qf2_terms * per_weights
-                per_td_errors = (td1.float().abs() + td2.float().abs()) * 0.5
             qf1_loss = (torch.pow(mean_std1, 2) + bias) * qf1_terms.mean()
             qf2_loss = (torch.pow(mean_std2, 2) + bias) * qf2_terms.mean()
             qf_loss = qf1_loss + qf2_loss
@@ -1604,6 +1692,7 @@ def build_fastdsac(
             "qf": qf1_target_next_value.mean().detach(),
             "mean_std1": mean_std1.detach(),
             "mean_std2": mean_std2.detach(),
+            **priority_metrics,
         }, per_td_errors, (bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost)
 
 
@@ -1745,7 +1834,9 @@ def build_fastdsac(
         raw_rewards = data["next"]["rewards"]
         rewards = normalize_reward(raw_rewards)
         data["next"]["rewards"] = rewards if args.reward_scale == 1.0 else rewards * args.reward_scale
-        critic_logs, per_td_errors, target = update_main(data, meanstd["mean_std1"], meanstd["mean_std2"])
+        critic_logs, per_td_errors, target = update_main(
+            data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards
+        )
         meanstd["mean_std1"] = critic_logs["mean_std1"]
         meanstd["mean_std2"] = critic_logs["mean_std2"]
         logs_dict.update(critic_logs)

@@ -1884,6 +1884,9 @@ def resolve_fastdsac_settings(config, defaults):
         "actor_update_interval", "alpha_update_interval", "target_update_interval",
         "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "reward_scale", "sigma_ema_decay",
         "action_distribution", "critic_backbone", "compact_heads", "weight_decay",
+        "critic_pal_enabled", "critic_pal_alpha", "critic_pal_min_td", "critic_pal_max_weight",
+        "critic_td_filter_enabled", "critic_td_filter_drop_fraction",
+        "critic_td_filter_keep_events", "critic_td_filter_event_reward_threshold",
     ):
         if config[field] is not None:
             settings[field] = config[field]

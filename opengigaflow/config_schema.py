@@ -507,6 +507,14 @@ class FastDSACConfig:
     use_per: bool | None = None
     auto_alpha: bool = True
     per: FastDSACPERConfig = field(default_factory=FastDSACPERConfig)
+    critic_pal_enabled: bool = False
+    critic_pal_alpha: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.5)
+    critic_pal_min_td: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1.0)
+    critic_pal_max_weight: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=5.0)
+    critic_td_filter_enabled: bool = False
+    critic_td_filter_drop_fraction: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.5)
+    critic_td_filter_keep_events: bool = True
+    critic_td_filter_event_reward_threshold: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.05)
 
 
 @dataclass
@@ -749,6 +757,8 @@ def validate_opengigaflow_config(config, context) -> None:
                 _raise_config_error(context, f"fastdsac.{alias}", f"conflicts with fastdsac.{legacy}")
         if fastdsac["target_tau"] == 0:
             _raise_config_error(context, "fastdsac.target_tau", "must be positive")
+        if fastdsac["critic_td_filter_drop_fraction"] > 0.95:
+            _raise_config_error(context, "fastdsac.critic_td_filter_drop_fraction", "must be in [0.0, 0.95]")
         for opt in ("actor", "critic", "alpha"):
             for name in ("beta1", "beta2", "lr_end", "weight_decay", "max_grad_norm"):
                 key = f"{opt}_{name}"
