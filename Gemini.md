@@ -1,0 +1,101 @@
+# FastDSAC 改动记录（`debug/FastDSAC`：`9c65ef7` ~ `23e2d95`）
+
+本文件整理 `debug/FastDSAC` 分支自 `9c65ef7692fad5a201b8893d46da672dadd513d9`（含）至当前 `HEAD`（`23e2d95`）共 6 次提交的新增/改动内容及实现功能。
+
+---
+
+## 提交总览
+
+| Commit | 日期 | 摘要 | 涉及文件 |
+|---|---|---|---|
+| `9c65ef7` | 2026-12-09 | 修复 AdamW 权重衰减分组 + 新增 Drive Critic 特征/动作对齐投影与紧凑头 | `fast_dsac.py`, `ocean/torch.py`, `rl.py`, `config_schema.py`, `opengigaflow.yaml`, `README.md` |
+| `ba9286a` | 2026-12-09 | 支持关闭 `policy_noise`、修复 warmup 调度器、新增预算告警与诊断、新增单卡基线配置 | `fast_dsac.py`, `rl.py`, `config_schema.py`, `opengigaflow.yaml`, `README.md`, `scripts/cluster_configs/fastdsac_drive_base.yaml` |
+| `bdcd57a` | 2026-12-09 | 降低 FastDSAC 日志采样频率至 2s + 修正分轴 `dq_da` 梯度幅值尺度 | `fast_dsac.py`, `rl.py` |
+| `03eac1c` | 2026-12-09 | 暴露 `fastdsac.log_interval_seconds` 配置项 | `opengigaflow.yaml`, `config_schema.py`, `rl.py` |
+| `79b243f` | 2026-12-10 | 新增 Critic 端零采样开销优先学习（PAL 损失加权 + 类 PPO 标准化 TD 过滤） | `fast_dsac.py`, `rl.py`, `config_schema.py`, `opengigaflow.yaml` |
+| `23e2d95` | 2026-12-10 | 新增 `tanh_mean_gaussian` 光滑均值高斯头与 `critic_clip_actions` 动作域对齐 | `fast_dsac.py`, `rl.py`, `config_schema.py`, `opengigaflow.yaml` |
+
+---
+
+## 分提交改动与功能说明
+
+### 1. `9c65ef7` — 权重衰减分组修复与 Drive Critic 对齐投影
+- **AdamW 权重衰减分组（`split_decay_parameters` / `resolve_weight_decay`）**：
+  - `fastdsac.weight_decay` 默认从 `0.1` 调整为 `0.01`（与 PPO 对齐），且仅作用于非归一化层的 2D+ 矩阵权重；bias、LayerNorm 仿射参数及所有 1D/标量参数衰减固定为 `0.0`。
+  - `fastdsac.alpha_weight_decay` 默认设为 `0.0`，防止 `log_alpha` 被拉向 0。
+  - 新增 `upgrade_legacy_optimizer_state`，恢复旧版单参数组 checkpoint 时自动迁移优化器与学习率调度器状态。
+- **Drive Critic 特征/动作对齐投影与紧凑头**：
+  - 新增 `fastdsac.critic_action_embed_dim`（默认 `128`）与 `fastdsac.critic_obs_embed_dim`（默认 `null`），在 `FastDSACDriveCritic` 中对动作/观测特征做 `Linear -> LayerNorm -> GELU` 投影后再拼接进入 Q 头（`0` 或 `null` 保持原始维度）。
+  - 新增 `fastdsac.compact_heads`（默认 `false`），开启后在 `DriveBackbone` 之上使用 1 层 Actor/Critic 头替代 3 层头。
+  - 完善 checkpoint 权重校验与 MFU/FLOPs 统计。
+
+### 2. `ba9286a` — `policy_noise` 可关闭、调度器修复与单卡基线配置
+- **允许关闭 target 截断噪声**：`fastdsac.policy_noise` 支持设为 `null` 或 `0`（关闭 `rsample_target`，避免小回报尺度下引入 `+13.82` 的 `target_log_prob` 偏移）。
+- **修复 Warmup 学习率调度**：CosineAnnealingLR 的 `T_max` 改为 `total_rounds - learning_starts - 1`，且仅在实际执行过对应更新后才推进 actor/critic/alpha 调度器。
+- **预算汇总与诊断增强**：
+  - 新增 `summarize_fastdsac_budget`，启动时打印 `effective_replay_ratio`、总回放容量和 warmup 步数，当回放比 `< 1.0` 时输出告警。
+  - 补充 `log_alpha`、`std_long_mean`、`std_lat_mean`、`dq_da_long_abs_mean`、`dq_da_lat_abs_mean` 诊断日志。
+- **新增单卡 Drive 基线配置**：新增 `scripts/cluster_configs/fastdsac_drive_base.yaml`（适配 24GB 显存：`vec.num_envs=4`、`buffer_size=256`、`batch_size=4096`、`utd=2.0`、`critic_backbone=independent`、`policy_noise=null`、`gamma=0.99`、`num_steps=3`、`reward_scale=5.0` 等）。
+
+### 3. `bdcd57a` — 日志节奏与分轴 `dq_da` 尺度修正
+- 将 FastDSAC 日志/诊断轮次最小间隔从 `0.25s` 调整为 `2.0s`（`FASTDSAC_LOG_INTERVAL_SECONDS`），减少同步与诊断开销。
+- 将 `dq_da_long_abs_mean` / `dq_da_lat_abs_mean` 乘以 batch size 还原为单样本梯度幅值，避免随 `batch_size` 缩放。
+
+### 4. `03eac1c` — 暴露日志间隔配置
+- 新增 `fastdsac.log_interval_seconds`（默认 `2.0`），支持通过 YAML/CLI 动态调整日志与诊断间隔，且续训时不强制与旧 checkpoint 一致。
+
+### 5. `79b243f` — Critic 端零采样开销优先学习（PAL 加权 + 标准化 TD 过滤）
+- 保持 `FastDSACReplay` 纯均匀采样与 `update_pol` 全量均匀更新不变，仅在 `update_main` 中通过纯张量函数 `compute_critic_priority_weights` 计算尺度不变的标准化 TD 分数 $z_i = \frac{|\delta_{1,i}| + |\delta_{2,i}|}{2(\frac{1}{2}(\sigma_{1,\text{detach},i} + \sigma_{2,\text{detach},i}) + b)}$（无 CPU-GPU 同步，兼容 `torch.compile`）。
+- **PAL 损失加权**（`critic_pal_enabled`，默认 `false`）：按 `z.clamp(min=min_td).pow(alpha).clamp(max=max_weight)` 对 Critic loss 加权。
+- **类 PPO 标准化 TD 过滤**（`critic_td_filter_enabled`，默认 `false`）：按分位数丢弃 batch 内 $z_i$ 最低的 `drop_fraction` 样本；`keep_events=true` 时基于 reward normalization/scale 之前的 `raw_rewards` 与 `bootstrap < 0.5` 强制保留终止帧与高奖励事件帧。
+- **双开关叠加与归一化**：同时开启时权重相乘（亦兼容 `per_weights`），再做均值归一化 `norm_w = eff_w / eff_w.mean().clamp_min(1e-8)` 维持有效学习率尺度不变。
+- 新增 `losses/fastdsac/*` 监控项：`critic_td_norm_mean`、`critic_td_norm_p95`、`critic_filter_kept_fraction`、`critic_pal_weight_max`。
+
+### 6. `23e2d95` — 自驾动作域适配（`tanh_mean_gaussian` + `critic_clip_actions`）
+- **光滑有界均值高斯头（`fastdsac.action_distribution=tanh_mean_gaussian`）**：
+  - 将均值头硬截断 `clamp(mu, -1, 1)` 替换为单次 `torch.tanh(mu.float())`，消除高频贴边控制时的零梯度死区；采样分布仍保持无 Jacobian 修正的 `GaussDistribution(mu, std)`，且确定性/评估输出不重复 `tanh`。
+- **Env-Critic 动作域对齐（`fastdsac.critic_clip_actions`，默认 `false`）**：
+  - `FastDSACCollector` 仍保留未裁剪策略采样动作（确保 `action_clip_fraction` 监控准确）；
+  - `update_main` 中送入 `qnet` 与 `qnet_target` 的动作裁剪至 `[-1, 1]`；
+  - `update_pol` 中送入 `policy_q` 的 `new_actions` 使用 STE 裁剪（`new_actions + (new_actions.clamp(-1, 1) - new_actions).detach()`），前向对齐环境执行域、反向 `dQ/da` 梯度直通。
+
+---
+
+## 新增/调整配置项速查（`fastdsac.*`）
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `critic_action_embed_dim` | `128` | Critic 动作对齐投影维度（`0`/`null` 关闭） |
+| `critic_obs_embed_dim` | `null` | Critic 观测特征对齐投影维度（`0`/`null` 关闭） |
+| `compact_heads` | `false` | `true` 使用 1 层 Actor/Critic 头 |
+| `weight_decay` | `0.01` | Actor/Critic 矩阵权重共享 AdamW 衰减 |
+| `alpha_weight_decay` | `0.0` | 温度参数 `log_alpha` 衰减 |
+| `policy_noise` | `0.001` | Target 截断半径；`null`/`0` 关闭 |
+| `log_interval_seconds` | `2.0` | 日志与诊断最小时间间隔（秒） |
+| `critic_pal_enabled` | `false` | 开启 Critic 端 PAL 损失加权 |
+| `critic_pal_alpha` / `min_td` / `max_weight` | `0.5` / `1.0` / `5.0` | PAL 幂次、下界截断与上界截断 |
+| `critic_td_filter_enabled` | `false` | 开启 Critic 端标准化 TD 分位数过滤 |
+| `critic_td_filter_drop_fraction` | `0.5` | 丢弃 batch 底部 $z_i$ 比例（`[0.0, 0.95]`） |
+| `critic_td_filter_keep_events` / `event_reward_threshold` | `true` / `0.05` | 强制保留终止帧及 `|raw_reward| > threshold` 事件帧 |
+| `action_distribution` | `gaussian` | 可选 `gaussian` / `tanh_gaussian` / `tanh_mean_gaussian` |
+| `critic_clip_actions` | `false` | Critic 输入裁剪至 `[-1, 1]`（Actor 侧 STE 梯度直通） |
+
+---
+
+## 2026-12-10：Critic 热路径精简、低 TD 漏留与目标熵退火
+
+### 新增／改动与实现功能
+
+- **Critic 热路径精简**：PAL 与 TD 过滤均关闭时，跳过标准化 TD 分数计算及排序；仅启用 PAL 时不排序；启用 TD 过滤时每次更新只计算过滤阈值所需的一次分位数。`critic_td_norm_p95` 移到 `log_target` 日志分支，仅在启用 PAL 或过滤时记录；双开关关闭时跳过该项及相关优先学习指标。
+- **低 TD 样本漏留**：在事件帧保留之后，按 `critic_td_filter_leak_fraction` 随机保留部分低 TD 样本，再沿用现有均值归一化。默认 `0.0` 不增加随机采样，保持原有筛选结果。
+- **目标熵线性退火**：`target_entropy_end=null` 保持初始目标熵；配置终值后，先保持初值，再按 agent-steps 线性变化至终值。未指定退火总步数时采用 `total_rounds * num_envs`；开始比例为 `1.0` 时在总步数处切换到终值。
+- **编译与续训**：策略更新读取固定地址的 0-D device Tensor，退火在外层原地写入，避免因目标熵数值变化重编译。checkpoint 保存配置及已有 agent-steps，恢复时据此重建当前目标熵。旧 checkpoint 缺失字段时采用关闭默认值。日志新增 `losses/fastdsac/target_entropy`。
+
+### 新增配置项速查（`fastdsac.*`）
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `critic_td_filter_leak_fraction` | `0.0` | 低 TD 样本漏留概率，范围 `[0.0, 1.0]` |
+| `target_entropy_end` | `null` | 目标熵终值；`null` 关闭退火，设置时须为有限数值 |
+| `target_entropy_anneal_steps` | `null` | 退火总 agent-steps，须为正整数；`null` 使用 `total_rounds * num_envs` |
+| `target_entropy_anneal_start_frac` | `0.0` | 开始退火的进度比例，范围 `[0.0, 1.0]` |

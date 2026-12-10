@@ -1696,6 +1696,9 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
     replay.restore_checkpoint_state(state["replay"])
     restore_rng_state(state["rng_state"])
     stats = model["stats"]
+    learner.target_entropy_tensor.fill_(learner.args.current_target_entropy(
+        learner.target_entropy, stats["agent_steps"]
+    ))
     stats.setdefault("update_credit", 0.0)
     stats.setdefault("actor_updates", stats["updates"] // 2)
     stats.setdefault("alpha_updates", stats["actor_updates"])
@@ -1810,7 +1813,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                         batch, global_step, update_index, logs, priority_feedback=priority_feedback,
                         log_target=should_log and update_index == updates - 1,
                         log_actor=update_index == actor_log_index,
-                        schedule=schedule,
+                        schedule=schedule, agent_steps=stats["agent_steps"],
                     )
                     del batch
                     stats["updates"] += 1
@@ -1882,10 +1885,11 @@ def resolve_fastdsac_settings(config, defaults):
     for field in (
         "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",
         "actor_update_interval", "alpha_update_interval", "target_update_interval",
-        "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "reward_scale", "sigma_ema_decay",
+        "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "target_entropy_end",
+        "target_entropy_anneal_steps", "target_entropy_anneal_start_frac", "reward_scale", "sigma_ema_decay",
         "action_distribution", "critic_clip_actions", "critic_backbone", "compact_heads", "weight_decay",
         "critic_pal_enabled", "critic_pal_alpha", "critic_pal_min_td", "critic_pal_max_weight",
-        "critic_td_filter_enabled", "critic_td_filter_drop_fraction",
+        "critic_td_filter_enabled", "critic_td_filter_drop_fraction", "critic_td_filter_leak_fraction",
         "critic_td_filter_keep_events", "critic_td_filter_event_reward_threshold",
     ):
         if config[field] is not None:

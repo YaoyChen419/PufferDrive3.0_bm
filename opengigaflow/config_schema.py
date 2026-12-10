@@ -480,6 +480,9 @@ class FastDSACConfig:
     reward_scale: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
     initial_alpha: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
     target_entropy: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    target_entropy_end: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
+    target_entropy_anneal_steps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    target_entropy_anneal_start_frac: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.0)
     n_step: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
     qf_min: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
     qf_max: float | None = _constrained_field(FINITE_NUMBER_CONSTRAINT, default=None)
@@ -515,6 +518,7 @@ class FastDSACConfig:
     critic_pal_max_weight: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=5.0)
     critic_td_filter_enabled: bool = False
     critic_td_filter_drop_fraction: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.5)
+    critic_td_filter_leak_fraction: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.0)
     critic_td_filter_keep_events: bool = True
     critic_td_filter_event_reward_threshold: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.05)
 

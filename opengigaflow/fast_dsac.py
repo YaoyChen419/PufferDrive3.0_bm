@@ -1,5 +1,7 @@
 """FastDSAC core from luge66/FastDSAC@7c916b430d474ee80df0dc391ddfd1c90c50bbe0."""
 
+import math
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -402,6 +404,9 @@ class BaseArgs:
 
     use_nact: bool = True
     target_entropy: float | None = None
+    target_entropy_end: float | None = None
+    target_entropy_anneal_steps: int | None = None
+    target_entropy_anneal_start_frac: float = 0.0
 
     # Critic
     v_min: float = -250.0
@@ -420,10 +425,34 @@ class BaseArgs:
     critic_pal_max_weight: float = 5.0
     critic_td_filter_enabled: bool = False
     critic_td_filter_drop_fraction: float = 0.5
+    critic_td_filter_leak_fraction: float = 0.0
     critic_td_filter_keep_events: bool = True
     critic_td_filter_event_reward_threshold: float = 0.05
 
+    def current_target_entropy(self, initial, agent_steps):
+        if self.target_entropy_end is None:
+            return initial
+        anneal_steps = self.target_entropy_anneal_steps or self.total_rounds * self.num_envs
+        progress = min(agent_steps / max(anneal_steps, 1), 1.0)
+        start = self.target_entropy_anneal_start_frac
+        if start == 1.0:
+            return self.target_entropy_end if progress >= 1.0 else initial
+        if progress <= start:
+            return initial
+        fraction = (progress - start) / max(1.0 - start, 1e-8)
+        return initial + fraction * (self.target_entropy_end - initial)
+
     def __post_init__(self):
+        if not 0.0 <= self.critic_td_filter_leak_fraction <= 1.0:
+            raise ValueError("critic_td_filter_leak_fraction must be in [0.0, 1.0]")
+        if self.target_entropy_end is not None and not math.isfinite(self.target_entropy_end):
+            raise ValueError("target_entropy_end must be finite")
+        if self.target_entropy_anneal_steps is not None and (
+            type(self.target_entropy_anneal_steps) is not int or self.target_entropy_anneal_steps <= 0
+        ):
+            raise ValueError("target_entropy_anneal_steps must be a positive integer")
+        if not 0.0 <= self.target_entropy_anneal_start_frac <= 1.0:
+            raise ValueError("target_entropy_anneal_start_frac must be in [0.0, 1.0]")
         self.critic_obs_embed_dim = 0 if self.critic_obs_embed_dim is None else int(self.critic_obs_embed_dim)
         self.critic_action_embed_dim = 0 if self.critic_action_embed_dim is None else int(self.critic_action_embed_dim)
         if self.policy_noise is not None:
@@ -1384,21 +1413,15 @@ def compute_critic_priority_weights(
     raw_rewards: torch.Tensor,
     args: BaseArgs,
     per_weights: torch.Tensor | None = None,
+    *, return_scores: bool = False,
 ):
     """Compute scale-invariant TD scores, optional PAL/TD-filter normalized weights, and diagnostics."""
+    if not (args.critic_pal_enabled or args.critic_td_filter_enabled):
+        return (None, {}, None) if return_scores else (None, {})
     mean_std_detach = 0.5 * (qf1_std_detach.float() + qf2_std_detach.float())
     z = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std_detach + args.bias))
     td_norm_mean = z.mean()
-    td_norm_p95 = torch.quantile(z, 0.95)
     ones_scalar = torch.ones((), device=z.device, dtype=torch.float32)
-
-    if not (args.critic_pal_enabled or args.critic_td_filter_enabled):
-        return None, {
-            "critic_td_norm_mean": td_norm_mean,
-            "critic_td_norm_p95": td_norm_p95,
-            "critic_filter_kept_fraction": ones_scalar,
-            "critic_pal_weight_max": ones_scalar,
-        }
 
     eff_w = torch.ones_like(z)
     if args.critic_pal_enabled:
@@ -1418,6 +1441,8 @@ def compute_critic_priority_weights(
                 | (bootstrap < 0.5)
                 | (raw_rewards.abs() > args.critic_td_filter_event_reward_threshold)
             )
+        if args.critic_td_filter_leak_fraction > 0.0:
+            keep_mask = keep_mask | (torch.rand_like(z) < args.critic_td_filter_leak_fraction)
         eff_w = eff_w * keep_mask.to(eff_w.dtype)
         filter_kept_fraction = keep_mask.float().mean()
     else:
@@ -1428,12 +1453,13 @@ def compute_critic_priority_weights(
 
     denom = eff_w.mean().clamp_min(1e-8)
     norm_w = eff_w / denom
-    return norm_w, {
+    metrics = {
         "critic_td_norm_mean": td_norm_mean,
-        "critic_td_norm_p95": td_norm_p95,
         "critic_filter_kept_fraction": filter_kept_fraction,
         "critic_pal_weight_max": norm_w.max(),
     }
+
+    return (norm_w, metrics, z) if return_scores else (norm_w, metrics)
 
 
 def build_fastdsac(
@@ -1486,6 +1512,7 @@ def build_fastdsac(
         requires_grad=args.auto_alpha,
     )
     target_entropy = -n_act if args.target_entropy is None else args.target_entropy
+    target_entropy_tensor = torch.tensor(float(target_entropy), dtype=torch.float32, device=device)
 
     def make_optimizer(name, groups, learning_rate):
         # Each group owns its LR tensor so schedulers never alias initial_lr across groups.
@@ -1669,8 +1696,8 @@ def build_fastdsac(
             per_td_errors = None
             if per_weights is not None:
                 per_td_errors = (td1.float().abs() + td2.float().abs()) * 0.5
-            norm_w, priority_metrics = compute_critic_priority_weights(
-                td1, td2, qf1_std_detach, qf2_std_detach, bootstrap, raw_rewards, args, per_weights
+            norm_w, priority_metrics, td_scores = compute_critic_priority_weights(
+                td1, td2, qf1_std_detach, qf2_std_detach, bootstrap, raw_rewards, args, per_weights, return_scores=True
             )
             if norm_w is not None:
                 qf1_terms = qf1_terms * norm_w
@@ -1702,7 +1729,7 @@ def build_fastdsac(
             "mean_std1": mean_std1.detach(),
             "mean_std2": mean_std2.detach(),
             **priority_metrics,
-        }, per_td_errors, (bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost)
+        }, per_td_errors, (bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost, td_scores)
 
 
     def update_pol(data, *, update_actor, update_alpha, log_actor=False):
@@ -1735,7 +1762,7 @@ def build_fastdsac(
                     qf_value = (qf1_value + qf2_value) / 2.0
                 actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
             if update_alpha:
-                alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy).mean()
+                alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy_tensor).mean()
             total_loss = actor_loss + alpha_loss if update_actor and update_alpha else (
                 actor_loss if update_actor else alpha_loss
             )
@@ -1829,7 +1856,7 @@ def build_fastdsac(
 
     def update(
         data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False,
-        log_actor=False, critic_step=None, schedule=None,
+        log_actor=False, critic_step=None, schedule=None, agent_steps=None,
     ):
         # update_index is zero-based within the current num_updates block.
         if logs_dict is None:
@@ -1856,8 +1883,14 @@ def build_fastdsac(
         logs_dict.update(critic_logs)
         if priority_feedback is not None:
             priority_feedback(data, per_td_errors)
+        if args.target_entropy_end is not None:
+            elapsed_steps = (global_step + 1) * args.num_envs if agent_steps is None else agent_steps
+            target_entropy_tensor.fill_(args.current_target_entropy(target_entropy, elapsed_steps))
         if log_target:
-            bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost = target
+            bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost, td_scores = target
+            if td_scores is not None:
+                logs_dict["critic_td_norm_p95"] = torch.quantile(td_scores, 0.95).detach()
+            logs_dict["target_entropy"] = target_entropy_tensor.detach().clone()
             no_bootstrap = ~bootstrap.bool()
             bootstrap_count = bootstrap.sum()
             count = bootstrap_count.clamp_min(1)
@@ -1903,6 +1936,7 @@ def build_fastdsac(
         qnet_target=qnet_target,
         log_alpha=log_alpha,
         target_entropy=target_entropy,
+        target_entropy_tensor=target_entropy_tensor,
         obs_normalizer=obs_normalizer,
         critic_obs_normalizer=critic_obs_normalizer,
         reward_normalizer=reward_normalizer,

@@ -440,6 +440,9 @@ fastdsac:
   reward_scale: null
   initial_alpha: null
   target_entropy: null
+  target_entropy_end: null
+  target_entropy_anneal_steps: null
+  target_entropy_anneal_start_frac: 0.0
   n_step: null
   qf_min: null
   qf_max: null
@@ -482,5 +485,6 @@ fastdsac:
   critic_pal_max_weight: 5.0
   critic_td_filter_enabled: false
   critic_td_filter_drop_fraction: 0.5
+  critic_td_filter_leak_fraction: 0.0
   critic_td_filter_keep_events: true
   critic_td_filter_event_reward_threshold: 0.05
