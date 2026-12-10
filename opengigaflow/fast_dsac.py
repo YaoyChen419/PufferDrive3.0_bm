@@ -206,9 +206,10 @@ class Actor(nn.Module):
     ):
         super().__init__()
         self.n_act = n_act
-        if action_distribution not in ("gaussian", "tanh_gaussian"):
+        if action_distribution not in ("gaussian", "tanh_gaussian", "tanh_mean_gaussian"):
             raise ValueError(f"Unsupported FastDSAC action distribution {action_distribution!r}")
         self.squashed = action_distribution == "tanh_gaussian"
+        self.tanh_mean = action_distribution == "tanh_mean_gaussian"
         self.distribution_cls = SquashedGaussDistribution if self.squashed else GaussDistribution
         if compact_head:
             self.net = nn.Sequential(nn.Linear(n_obs, hidden_dim, device=device), nn.GELU())
@@ -251,17 +252,20 @@ class Actor(nn.Module):
             mu_raw = mu.detach()
             log_std_raw = log_std.detach()
             saturation["mu_raw_abs_mean"] = mu_raw.float().abs().mean()
-            if not self.squashed:
+            if not self.squashed and not self.tanh_mean:
                 saturation["mu_saturation_fraction"] = ((mu_raw < self.mu_min) | (mu_raw > self.mu_max)).float().mean()
                 saturation["mu_clamp_grad_pass_fraction"] = 1.0 - saturation["mu_saturation_fraction"]
             saturation["log_std_saturation_fraction"] = (
                 (log_std_raw < self.std_min) | (log_std_raw > self.std_max)
             ).float().mean()
-        mu = mu.float() if self.squashed else torch.clamp(mu, self.mu_min, self.mu_max)
+        mu = torch.tanh(mu.float()) if self.tanh_mean else (
+            mu.float() if self.squashed else torch.clamp(mu, self.mu_min, self.mu_max)
+        )
         if saturation is not None:
             mean_action = mu.detach().float()
             if self.squashed:
                 mean_action = mean_action.tanh()
+            if self.squashed or self.tanh_mean:
                 saturation["mu_tanh_near_bound_fraction"] = (mean_action.abs() > 0.99).float().mean()
             else:
                 saturation["mu_clamped_abs_mean"] = mean_action.abs().mean()
@@ -377,6 +381,7 @@ class BaseArgs:
     initial_alpha: float = 1e-4
     auto_alpha: bool = True
     action_distribution: str = "gaussian"
+    critic_clip_actions: bool = False
     reward_scale: float = 1.0
     sigma_ema_decay: float = 0.995
 
@@ -1592,7 +1597,10 @@ def build_fastdsac(
                 (qf1_target_next_value, qf1_target_next_std), (
                     qf2_target_next_value,
                     qf2_target_next_std,
-                ) = qnet_target(next_critic_observations, next_state_actions)
+                ) = qnet_target(
+                    next_critic_observations,
+                    next_state_actions.clamp(-1.0, 1.0) if args.critic_clip_actions else next_state_actions,
+                )
                 (
                     qf1_target_next_value,
                     qf1_target_next_std,
@@ -1619,7 +1627,8 @@ def build_fastdsac(
                     qf_target_next_value_sample = 0.5 * (
                         qf1_target_next_value_sample + qf2_target_next_value_sample
                     )
-            (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, actions)
+            critic_actions = actions.clamp(-1.0, 1.0) if args.critic_clip_actions else actions
+            (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, critic_actions)
             with torch.no_grad():
                 tau_b = 0.005 if args.sigma_ema_decay == 0.995 else 1.0 - args.sigma_ema_decay
                 mean_std1 = ema_update_tensor(
@@ -1714,7 +1723,12 @@ def build_fastdsac(
                 with torch.no_grad():
                     new_actions, new_log_prob = actor(data["observations"])
             if update_actor:
-                (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, new_actions)
+                # 前向使用环境动作，反向保留采样动作的梯度。
+                critic_actions = (
+                    new_actions + (new_actions.clamp(-1.0, 1.0) - new_actions).detach()
+                    if args.critic_clip_actions else new_actions
+                )
+                (qf1_value, _), (qf2_value, _) = policy_q(critic_observations, critic_actions)
                 if args.use_cdq:
                     qf_value = torch.minimum(qf1_value, qf2_value)
                 else:

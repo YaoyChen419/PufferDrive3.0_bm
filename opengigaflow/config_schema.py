@@ -428,6 +428,7 @@ class FastDSACCheckpointFormat(Enum):
 class FastDSACActionDistribution(Enum):
     gaussian = "gaussian"
     tanh_gaussian = "tanh_gaussian"
+    tanh_mean_gaussian = "tanh_mean_gaussian"
 
 
 class FastDSACCriticBackbone(Enum):
@@ -438,6 +439,7 @@ class FastDSACCriticBackbone(Enum):
 @dataclass
 class FastDSACConfig:
     action_distribution: FastDSACActionDistribution = FastDSACActionDistribution.gaussian
+    critic_clip_actions: bool = False
     enabled: bool = False
     actor_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=512)
     critic_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=1024)

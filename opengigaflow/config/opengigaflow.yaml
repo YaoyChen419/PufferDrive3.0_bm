@@ -394,6 +394,7 @@ eval:
 fastdsac:
   enabled: false
   action_distribution: gaussian
+  critic_clip_actions: false
   actor_hidden_dim: 512
   critic_hidden_dim: 1024
   critic_backbone: shared  # shared or independent per Q network
