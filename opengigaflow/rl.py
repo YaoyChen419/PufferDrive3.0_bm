@@ -1783,7 +1783,13 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
             stats["utd_new_transitions"] = new_transitions
             stats["utd_critic_updates"] = 0
             if global_step > args.learning_starts and stats["valid_transitions"]:
-                updates, stats["update_credit"] = args.critic_budget(new_transitions, stats["update_credit"])
+                effective_transitions = new_transitions
+                if args.replay_prescreen_adaptive_utd:
+                    candidate_ids, candidate_positions = replay.prescreen_candidates(args.batch_size)
+                    diagnostics = replay.candidate_diagnostics(candidate_ids, candidate_positions, update_ema=True)
+                    replay.utd_scale.copy_(diagnostics["prescreen_kept_fraction"].clamp_min(args.replay_prescreen_min_utd_scale))
+                    effective_transitions *= replay.utd_scale.item()
+                updates, stats["update_credit"] = args.critic_budget(effective_transitions, stats["update_credit"])
                 logs = None
                 if priority_feedback is not None and updates:
                     anneal_steps = config["fastdsac"]["per_beta_anneal_steps"]
@@ -1800,21 +1806,33 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                     ), None)
                 for update_index in range(updates):
                     profile("train_sample", global_step, nest=update_index == 0)
-                    if priority_feedback is None:
+                    schedule = learner.update_schedule(global_step, update_index, stats["updates"] + 1)
+                    actor_observations = None
+                    td_feedback = None
+                    prescreen_diag = {}
+                    if args.replay_prescreen_enabled:
+                        batch, coordinates, actor_observations, prescreen_diag = replay.sample_prescreened(
+                            args.batch_size, need_actor_batch=schedule[0] or schedule[1],
+                            log_diagnostics=should_log and update_index == updates - 1,
+                        )
+                        def td_feedback(scores):
+                            replay.update_cached_z(*coordinates, scores)
+                    elif priority_feedback is None:
                         batch = replay.sample(args.batch_size)
                     else:
                         batch = replay.sample(args.batch_size, stats["per_beta"])
                     batch_count = batch.batch_size[0]
                     stats["sampled_transitions"] += batch_count
                     profile("train_update", global_step)
-                    schedule = learner.update_schedule(global_step, update_index, stats["updates"] + 1)
                     actor_due, alpha_due, target_due = schedule
                     logs = learner.update(
                         batch, global_step, update_index, logs, priority_feedback=priority_feedback,
                         log_target=should_log and update_index == updates - 1,
                         log_actor=update_index == actor_log_index,
                         schedule=schedule, agent_steps=stats["agent_steps"],
+                        actor_observations=actor_observations, td_feedback=td_feedback,
                     )
+                    logs.update(prescreen_diag)
                     del batch
                     stats["updates"] += 1
                     stats["utd_critic_updates"] += 1
@@ -1881,6 +1899,8 @@ def resolve_fastdsac_settings(config, defaults):
         if config[alias] is not None:
             per[field] = config[alias]
 
+    from opengigaflow.fast_dsac import validate_prescreen_settings
+    validate_prescreen_settings(config)
     settings = {}
     for field in (
         "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",
@@ -1889,6 +1909,15 @@ def resolve_fastdsac_settings(config, defaults):
         "target_entropy_anneal_steps", "target_entropy_anneal_start_frac", "reward_scale", "sigma_ema_decay",
         "action_distribution", "critic_clip_actions", "critic_backbone", "compact_heads", "weight_decay",
         "critic_pal_enabled", "critic_pal_alpha", "critic_pal_min_td", "critic_pal_max_weight",
+        "replay_prescreen_enabled",
+        "replay_prescreen_oversample_factor",
+        "replay_prescreen_leak_fraction",
+        "replay_prescreen_keep_events",
+        "replay_prescreen_event_reward_threshold",
+        "replay_prescreen_adaptive_utd",
+        "replay_prescreen_ema_beta",
+        "replay_prescreen_threshold_scale",
+        "replay_prescreen_min_utd_scale",
         "critic_td_filter_enabled", "critic_td_filter_drop_fraction", "critic_td_filter_leak_fraction",
         "critic_td_filter_keep_events", "critic_td_filter_event_reward_threshold",
     ):
@@ -1931,7 +1960,7 @@ def resolve_fastdsac_settings(config, defaults):
 def train_fastdsac(args, logger=None):
     from dataclasses import asdict, replace
 
-    from opengigaflow.fast_dsac import BaseArgs, FastDSACReplay, PrioritizedFastDSACReplay, resolve_weight_decay
+    from opengigaflow.fast_dsac import BaseArgs, FastDSACReplay, CachedTDFastDSACReplay, PrioritizedFastDSACReplay, resolve_weight_decay
 
     args = normalize_opengigaflow_config(args, "FastDSAC training")
     validate_opengigaflow_config(args, "FastDSAC training")
@@ -2072,6 +2101,8 @@ def train_fastdsac(args, logger=None):
             replay_bytes += vecenv.num_agents * learner_args.buffer_size * flag_bytes + num_steps * (flag_bytes + float_bytes)
         if per["enabled"]:
             replay_bytes += (vecenv.num_agents * learner_args.buffer_size + 1) * float_bytes
+        if learner_args.replay_prescreen_enabled:
+            replay_bytes += vecenv.num_agents * learner_args.buffer_size * (float_bytes + 1)
         free_bytes = torch.cuda.mem_get_info(device)[0] if is_cuda_device(device) else psutil.virtual_memory().available
         if replay_bytes >= free_bytes:
             raise opengigaflow.APIUsageError(
@@ -2085,7 +2116,9 @@ def train_fastdsac(args, logger=None):
             observation_dtype=observation_dtype, n_steps=num_steps, gamma=learner_args.gamma,
             reward_transform=normalize_training_rewards if train_config["normalize_rewards"] else None,
         )
-        if per["enabled"]:
+        if learner_args.replay_prescreen_enabled:
+            replay = CachedTDFastDSACReplay(*replay_args, prescreen_args=learner_args, **replay_options)
+        elif per["enabled"]:
             replay = PrioritizedFastDSACReplay(*replay_args, per=per, **replay_options)
         else:
             replay = FastDSACReplay(*replay_args, **replay_options)

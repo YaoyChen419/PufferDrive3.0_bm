@@ -516,6 +516,15 @@ class FastDSACConfig:
     critic_pal_alpha: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.5)
     critic_pal_min_td: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1.0)
     critic_pal_max_weight: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=5.0)
+    replay_prescreen_enabled: bool = False
+    replay_prescreen_oversample_factor: float = 2.0
+    replay_prescreen_leak_fraction: float = 0.05
+    replay_prescreen_keep_events: bool = True
+    replay_prescreen_event_reward_threshold: float = 0.05
+    replay_prescreen_adaptive_utd: bool = False
+    replay_prescreen_ema_beta: float = 0.25
+    replay_prescreen_threshold_scale: float = 0.05
+    replay_prescreen_min_utd_scale: float = 0.25
     critic_td_filter_enabled: bool = False
     critic_td_filter_drop_fraction: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.5)
     critic_td_filter_leak_fraction: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.0)
@@ -763,6 +772,11 @@ def validate_opengigaflow_config(config, context) -> None:
                 _raise_config_error(context, f"fastdsac.{alias}", f"conflicts with fastdsac.{legacy}")
         if fastdsac["target_tau"] == 0:
             _raise_config_error(context, "fastdsac.target_tau", "must be positive")
+        from opengigaflow.fast_dsac import validate_prescreen_settings
+        try:
+            validate_prescreen_settings(fastdsac)
+        except ValueError as error:
+            _raise_config_error(context, "fastdsac.replay_prescreen", str(error))
         if fastdsac["critic_td_filter_drop_fraction"] > 0.95:
             _raise_config_error(context, "fastdsac.critic_td_filter_drop_fraction", "must be in [0.0, 0.95]")
         for opt in ("actor", "critic", "alpha"):

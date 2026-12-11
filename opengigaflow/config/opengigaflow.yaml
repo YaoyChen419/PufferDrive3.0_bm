@@ -483,6 +483,15 @@ fastdsac:
   critic_pal_alpha: 0.5
   critic_pal_min_td: 1.0
   critic_pal_max_weight: 5.0
+  replay_prescreen_enabled: false
+  replay_prescreen_oversample_factor: 2.0
+  replay_prescreen_leak_fraction: 0.05
+  replay_prescreen_keep_events: true
+  replay_prescreen_event_reward_threshold: 0.05
+  replay_prescreen_adaptive_utd: false
+  replay_prescreen_ema_beta: 0.25
+  replay_prescreen_threshold_scale: 0.05
+  replay_prescreen_min_utd_scale: 0.25
   critic_td_filter_enabled: false
   critic_td_filter_drop_fraction: 0.5
   critic_td_filter_leak_fraction: 0.0

@@ -99,3 +99,27 @@
 | `target_entropy_end` | `null` | 目标熵终值；`null` 关闭退火，设置时须为有限数值 |
 | `target_entropy_anneal_steps` | `null` | 退火总 agent-steps，须为正整数；`null` 使用 `total_rounds * num_envs` |
 | `target_entropy_anneal_start_frac` | `0.0` | 开始退火的进度比例，范围 `[0.0, 1.0]` |
+
+## 2026-12-11：Cached-TD 索引预筛与自适应 UTD
+
+### 新增／改动与实现功能
+
+- `CachedTDFastDSACReplay` 先抽取候选坐标，只读取缓存 TD 分数和事件标记，再用固定长度 `topk` 选出 Critic batch。仅对选中坐标读取完整 transition，不计算全局 `cumsum`，不增加网络前向。Actor 和温度更新使用均匀候选前缀的观测。
+- 新槽位分数为 `1e6`，事件分数至少为 `1e5`，随机漏留分数至少为 `2e5`。这些分数提供优先级；有限候选池和有限 batch 无法保证每条新样本在覆盖前都被访问，也无法保证事件帧全部入选。
+- Critic 沿用已有 TD 计算结果，在编译函数外写回缓存；仅日志轮计算预筛诊断，指标位于 `losses/fastdsac/prescreen_*`。原 replay 与 PER replay 保持原实现，预筛与 PER 互斥。
+- 自适应 UTD 每轮独立抽取标量候选，使用已访问分数的最大值更新 EMA，按阈值通过率缩放本轮更新预算。每轮读取一次 GPU 标量以决定 Python 更新次数；每次网络更新的 batch 大小固定。EMA、缩放系数及缓存随 full checkpoint 保存，配置沿用已有一致性校验。
+- 预筛 replay 沿用原有均匀抽样布局，利用 collector 提供的 CPU agent IDs 维护有效 agent 列表，采样时无需 GPU `nonzero` 或标量读取。恢复时一次性重建这份列表。编译兼容性指固定 shape 的网络更新；整个 replay 采样函数不纳入 CUDA Graph。
+
+### 新增配置项速查（`fastdsac.*`）
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `replay_prescreen_enabled` | `false` | 开启索引预筛 |
+| `replay_prescreen_oversample_factor` | `2.0` | 候选池倍数，有限且 `>= 1` |
+| `replay_prescreen_leak_fraction` | `0.05` | 随机漏留概率，范围 `[0, 1]` |
+| `replay_prescreen_keep_events` | `true` | 提升事件帧的排序分数 |
+| `replay_prescreen_event_reward_threshold` | `0.05` | 原始奖励事件阈值，有限且 `>= 0`；终止帧也记为事件 |
+| `replay_prescreen_adaptive_utd` | `false` | 开启预算缩放，要求预筛开启且显式设置 `utd` |
+| `replay_prescreen_ema_beta` | `0.25` | 最大已访问 TD 的 EMA 新值权重，范围 `(0, 1]` |
+| `replay_prescreen_threshold_scale` | `0.05` | EMA 阈值倍数，有限且 `>= 0` |
+| `replay_prescreen_min_utd_scale` | `0.25` | 更新预算缩放下界，范围 `(0, 1]` |

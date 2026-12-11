@@ -17,6 +17,36 @@ from torch.amp import GradScaler, autocast
 from torch.distributions import Independent, Normal, TanhTransform
 
 
+PRESCREEN_UNVISITED_SCORE = 1e6
+PRESCREEN_EVENT_SCORE = 1e5
+PRESCREEN_LEAK_SCORE = 2e5
+PRESCREEN_VISITED_CUTOFF = PRESCREEN_UNVISITED_SCORE * 0.5
+
+
+def validate_prescreen_settings(config):
+    for suffix, lower, upper, exclusive in (
+        ("oversample_factor", 1.0, math.inf, False),
+        ("leak_fraction", 0.0, 1.0, False),
+        ("event_reward_threshold", 0.0, math.inf, False),
+        ("ema_beta", 0.0, 1.0, True),
+        ("threshold_scale", 0.0, math.inf, False),
+        ("min_utd_scale", 0.0, 1.0, True),
+    ):
+        key = "replay_prescreen_" + suffix
+        value = config[key]
+        if not math.isfinite(value) or value > upper or value < lower or (exclusive and value == lower):
+            raise ValueError(f"{key} has an invalid range or is not finite")
+    enabled = config["replay_prescreen_enabled"]
+    per = config.get("per", {})
+    per_enabled = config.get("use_per")
+    if per_enabled is None:
+        per_enabled = per.get("enabled", False)
+    if enabled and per_enabled:
+        raise ValueError("PER and replay prescreen are mutually exclusive")
+    if config["replay_prescreen_adaptive_utd"] and (not enabled or config["utd"] is None):
+        raise ValueError("adaptive UTD requires replay prescreen and explicit utd")
+
+
 class GaussDistribution:
 
     def __init__(self, mean, std, device):
@@ -429,6 +459,16 @@ class BaseArgs:
     critic_td_filter_keep_events: bool = True
     critic_td_filter_event_reward_threshold: float = 0.05
 
+    replay_prescreen_enabled: bool = False
+    replay_prescreen_oversample_factor: float = 2.0
+    replay_prescreen_leak_fraction: float = 0.05
+    replay_prescreen_keep_events: bool = True
+    replay_prescreen_event_reward_threshold: float = 0.05
+    replay_prescreen_adaptive_utd: bool = False
+    replay_prescreen_ema_beta: float = 0.25
+    replay_prescreen_threshold_scale: float = 0.05
+    replay_prescreen_min_utd_scale: float = 0.25
+
     def current_target_entropy(self, initial, agent_steps):
         if self.target_entropy_end is None:
             return initial
@@ -443,6 +483,7 @@ class BaseArgs:
         return initial + fraction * (self.target_entropy_end - initial)
 
     def __post_init__(self):
+        validate_prescreen_settings(vars(self))
         if not 0.0 <= self.critic_td_filter_leak_fraction <= 1.0:
             raise ValueError("critic_td_filter_leak_fraction must be in [0.0, 1.0]")
         if self.target_entropy_end is not None and not math.isfinite(self.target_entropy_end):
@@ -1046,6 +1087,9 @@ class FastDSACReplay(SimpleReplayBuffer):
             self._checkpoint_fields += ("step_ids",)
         self.write_positions = torch.zeros(n_env, dtype=torch.long, device=device)
         self.valid_counts = torch.zeros(n_env, dtype=torch.long, device=device)
+        self.active_agent_ids = torch.empty(0, dtype=torch.long, device=device)
+        self.active_agent_set = set()
+        self._active_agent_ids_dirty = False
 
     def checkpoint_state(self):
         return {field: getattr(self, field) for field in self._checkpoint_fields}
@@ -1053,9 +1097,24 @@ class FastDSACReplay(SimpleReplayBuffer):
     def restore_checkpoint_state(self, state):
         for field in self._checkpoint_fields:
             getattr(self, field).copy_(state[field])
+        # Rebuild host layout metadata once during restore, outside the sampling path.
+        self.active_agent_set = set(self.valid_counts.cpu().nonzero().flatten().tolist())
+        self.active_agent_ids = torch.tensor(sorted(self.active_agent_set), dtype=torch.long, device=self.device)
+        self._active_agent_ids_dirty = False
+
+    def _track_active_agents(self, agent_ids):
+        if torch.is_tensor(agent_ids) and agent_ids.device.type != "cpu":
+            self._active_agent_ids_dirty = True
+            return
+        host_ids = agent_ids.tolist() if hasattr(agent_ids, "tolist") else list(agent_ids)
+        previous_count = len(self.active_agent_set)
+        self.active_agent_set.update(host_ids)
+        if len(self.active_agent_set) != previous_count:
+            self.active_agent_ids = torch.tensor(sorted(self.active_agent_set), dtype=torch.long, device=self.device)
 
     @torch.no_grad()
     def extend(self, agent_ids, transitions):
+        self._track_active_agents(agent_ids)
         ids = torch.as_tensor(agent_ids, device=self.device)
         positions = self.write_positions[ids]
         successor = transitions["next"]
@@ -1072,7 +1131,10 @@ class FastDSACReplay(SimpleReplayBuffer):
         return ids, positions
 
     def _sample_layout(self, batch_size):
-        ids = self.valid_counts.nonzero().flatten()
+        if self._active_agent_ids_dirty:
+            self.active_agent_ids = self.valid_counts.nonzero().flatten()
+            self._active_agent_ids_dirty = False
+        ids = self.active_agent_ids
         if ids.numel() == 0:
             raise ValueError("FastDSAC replay has no valid transitions")
         samples_per_agent, remainder = divmod(batch_size, ids.numel())
@@ -1093,10 +1155,14 @@ class FastDSACReplay(SimpleReplayBuffer):
     def sample(self, batch_size):
         ids, samples_per_agent, extra_rows = self._sample_layout(batch_size)
         counts = self.valid_counts[ids, None]
-        positions = (torch.rand((ids.numel(), samples_per_agent), dtype=torch.float64, device=self.device) * counts).long()
+        # float32 has exact integer precision up to 2^24, avoiding slow FP64 RNG on consumer GPUs.
+        positions = (
+            torch.rand((ids.numel(), samples_per_agent), dtype=torch.float32, device=self.device) * counts
+        ).long().clamp_max(counts - 1)
         if extra_rows is not None:
-            extra_draws = torch.rand((extra_rows.numel(), 1), dtype=torch.float64, device=self.device)
-            extra_positions = (extra_draws * counts[extra_rows]).long()
+            extra_counts = counts[extra_rows]
+            extra_draws = torch.rand((extra_rows.numel(), 1), dtype=torch.float32, device=self.device)
+            extra_positions = (extra_draws * extra_counts).long().clamp_max(extra_counts - 1)
             rows, positions = self._join_draws(positions, extra_rows, extra_positions)
             ids = ids[rows]
         return self._gather(ids, positions)
@@ -1142,6 +1208,96 @@ class FastDSACReplay(SimpleReplayBuffer):
         if self.n_steps > 1:
             batch["next", "effective_n_steps"] = effective_n_steps.flatten()
         return batch
+
+
+class CachedTDFastDSACReplay(FastDSACReplay):
+    _checkpoint_fields = (*FastDSACReplay._checkpoint_fields, "cached_z", "is_event", "ema_max_z", "utd_scale")
+
+    def __init__(self, *replay_args, prescreen_args, **replay_options):
+        super().__init__(*replay_args, **replay_options)
+        self.prescreen_args = prescreen_args
+        shape = self.observations.shape[:2]
+        self.cached_z = torch.zeros(shape, dtype=torch.float32, device=self.device)
+        self.is_event = torch.zeros(shape, dtype=torch.bool, device=self.device)
+        self.ema_max_z = torch.zeros((), device=self.device)
+        self.utd_scale = torch.ones((), device=self.device)
+
+    @torch.no_grad()
+    def extend(self, agent_ids, transitions):
+        ids, positions = super().extend(agent_ids, transitions)
+        self.cached_z[ids, positions] = PRESCREEN_UNVISITED_SCORE
+        successor = transitions["next"]
+        self.is_event[ids, positions] = successor["dones"].bool() | (
+            successor["rewards"].abs() > self.prescreen_args.replay_prescreen_event_reward_threshold
+        )
+        return ids, positions
+
+    @torch.no_grad()
+    def prescreen_candidates(self, batch_size):
+        args = self.prescreen_args
+        candidate_count = max(batch_size, int(round(batch_size * args.replay_prescreen_oversample_factor)))
+        ids, samples_per_agent, extra_rows = self._sample_layout(candidate_count)
+        counts = self.valid_counts[ids, None]
+        positions = (
+            torch.rand((ids.numel(), samples_per_agent), device=self.device, dtype=torch.float32) * counts
+        ).long().clamp_max(counts - 1)
+        if extra_rows is not None:
+            extra_counts = counts[extra_rows]
+            extra_positions = (
+                torch.rand((extra_rows.numel(), 1), device=self.device, dtype=torch.float32) * extra_counts
+            ).long().clamp_max(extra_counts - 1)
+            rows, positions = self._join_draws(positions, extra_rows, extra_positions)
+            ids = ids[rows]
+        else:
+            ids = ids.repeat_interleave(samples_per_agent)
+        positions = positions.flatten()
+        # Permute candidates so the [:batch_size] actor prefix covers all active agents uniformly.
+        permutation = torch.randperm(ids.numel(), device=self.device)
+        return ids[permutation], positions[permutation]
+
+    @torch.no_grad()
+    def candidate_diagnostics(self, ids, positions, *, update_ema=False):
+        args = self.prescreen_args
+        scores = self.cached_z[ids, positions]
+        events = self.is_event[ids, positions]
+        visited = scores < PRESCREEN_VISITED_CUTOFF
+        visited_count = visited.sum().clamp_min(1)
+        if update_ema:
+            batch_max = scores.masked_fill(~visited, 0).max()
+            smoothed = self.ema_max_z.lerp(batch_max, args.replay_prescreen_ema_beta)
+            self.ema_max_z.copy_(torch.where(visited.any(), smoothed, self.ema_max_z))
+        threshold = args.replay_prescreen_threshold_scale * self.ema_max_z
+        kept = ((scores >= threshold) | events | ~visited).float().mean()
+        if not args.replay_prescreen_adaptive_utd:
+            kept = torch.full_like(kept, 1.0 / args.replay_prescreen_oversample_factor)
+        return {
+            "prescreen_unvisited_fraction": (~visited).float().mean(),
+            "prescreen_event_fraction": events.float().mean(),
+            "prescreen_cached_z_mean": scores.masked_fill(~visited, 0).sum() / visited_count,
+            "prescreen_kept_fraction": kept,
+            "prescreen_utd_scale": self.utd_scale.clone(),
+        }
+
+    @torch.no_grad()
+    def sample_prescreened(self, batch_size, *, need_actor_batch, log_diagnostics=False):
+        ids, positions = self.prescreen_candidates(batch_size)
+        scores = self.cached_z[ids, positions].clone()
+        args = self.prescreen_args
+        if args.replay_prescreen_keep_events:
+            scores = torch.where(self.is_event[ids, positions], scores.clamp_min(PRESCREEN_EVENT_SCORE), scores)
+        if args.replay_prescreen_leak_fraction > 0:
+            leak = torch.rand_like(scores) < args.replay_prescreen_leak_fraction
+            scores = torch.where(leak, scores.clamp_min(PRESCREEN_LEAK_SCORE), scores)
+        selected = torch.topk(scores, batch_size, sorted=False).indices
+        critic_ids, critic_positions = ids[selected], positions[selected]
+        batch = self._gather(critic_ids, critic_positions[:, None])
+        actor_obs = self.observations[ids[:batch_size], positions[:batch_size]].float() if need_actor_batch else None
+        diagnostics = self.candidate_diagnostics(ids, positions) if log_diagnostics else {}
+        return batch, (critic_ids, critic_positions), actor_obs, diagnostics
+
+    @torch.no_grad()
+    def update_cached_z(self, agent_ids, positions, td_scores):
+        self.cached_z[agent_ids, positions] = td_scores.detach().to(self.cached_z.dtype)
 
 
 class PrioritizedFastDSACReplay(FastDSACReplay):
@@ -1417,6 +1573,10 @@ def compute_critic_priority_weights(
 ):
     """Compute scale-invariant TD scores, optional PAL/TD-filter normalized weights, and diagnostics."""
     if not (args.critic_pal_enabled or args.critic_td_filter_enabled):
+        if args.replay_prescreen_enabled and return_scores:
+            mean_std = 0.5 * (qf1_std_detach.float() + qf2_std_detach.float())
+            scores = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std + args.bias))
+            return None, {}, scores
         return (None, {}, None) if return_scores else (None, {})
     mean_std_detach = 0.5 * (qf1_std_detach.float() + qf2_std_detach.float())
     z = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std_detach + args.bias))
@@ -1484,7 +1644,8 @@ def build_fastdsac(
         else "mps" if args.cuda and torch.backends.mps.is_available() else "cpu"
     )
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
-    scaler = GradScaler(enabled=amp_enabled and amp_dtype == torch.float16)
+    use_scaler = amp_enabled and amp_dtype == torch.float16
+    scaler = GradScaler(enabled=use_scaler)
     if args.obs_normalization:
         obs_normalizer = EmpiricalNormalization(shape=n_obs, device=device)
         critic_obs_normalizer = EmpiricalNormalization(
@@ -1523,6 +1684,7 @@ def build_fastdsac(
             lr=torch.tensor(learning_rate, device=device),
             betas=(getattr(args, f"{name}_beta1"), getattr(args, f"{name}_beta2")),
             eps=getattr(args, f"{name}_eps"),
+            fused=device.type == "cuda",
         )
 
     q_optimizer = make_optimizer(
@@ -1563,10 +1725,8 @@ def build_fastdsac(
     one_step_discount = torch.as_tensor(args.gamma, device=device, dtype=torch.float32)
 
     def q_evaluate(mean, std):
-        normal = Normal(torch.zeros_like(mean), torch.ones_like(std))
-        z = normal.sample()
-        z = torch.clamp(z, -3, 3)
-        q_value = mean + torch.mul(z, std)
+        z = torch.randn_like(mean).clamp(-3.0, 3.0)
+        q_value = mean + z * std
         return (mean, std, q_value)
 
 
@@ -1577,7 +1737,6 @@ def build_fastdsac(
 
 
     @torch.no_grad()
-    @torch._dynamo.disable
     def ema_update_tensor(
         prev: torch.Tensor | None,
         x: torch.Tensor,
@@ -1585,10 +1744,10 @@ def build_fastdsac(
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        cur = x.detach().mean().clone().to(device=device, dtype=dtype)
+        cur = x.detach().mean().to(device=device, dtype=dtype)
         if prev is None:
             return cur
-        return prev.mul_(1 - tau).add_(tau * cur)
+        return prev * (1.0 - tau) + tau * cur
 
 
     def update_main(data, oldmean_std1, oldmean_std2, raw_rewards=None):
@@ -1709,8 +1868,11 @@ def build_fastdsac(
             qf2_loss = (torch.pow(mean_std2, 2) + bias) * qf2_terms.mean()
             qf_loss = qf1_loss + qf2_loss
         q_optimizer.zero_grad(set_to_none=True)
-        scaler.scale(qf_loss).backward()
-        scaler.unscale_(q_optimizer)
+        if use_scaler:
+            scaler.scale(qf_loss).backward()
+            scaler.unscale_(q_optimizer)
+        else:
+            qf_loss.backward()
         if args.use_grad_norm_clipping:
             critic_grad_norm = torch.nn.utils.clip_grad_norm_(
                 qnet.parameters(),
@@ -1718,8 +1880,11 @@ def build_fastdsac(
             )
         else:
             critic_grad_norm = torch.tensor(0.0, device=device)
-        scaler.step(q_optimizer)
-        scaler.update()
+        if use_scaler:
+            scaler.step(q_optimizer)
+            scaler.update()
+        else:
+            q_optimizer.step()
         return {
             "critic_grad_norm": critic_grad_norm.detach(),
             "qf_loss": qf_loss.detach(),
@@ -1778,9 +1943,13 @@ def build_fastdsac(
                 )
         actor_optimizer.zero_grad(set_to_none=True)
         alpha_optimizer.zero_grad(set_to_none=True)
-        scaler.scale(total_loss).backward()
+        if use_scaler:
+            scaler.scale(total_loss).backward()
+        else:
+            total_loss.backward()
         if log_actor:
-            scaler.unscale_(actor_optimizer)
+            if use_scaler:
+                scaler.unscale_(actor_optimizer)
             mu_output = tuple(getattr(actor, "head", actor).fc_mu[-1].parameters())
             mu_output_before = tuple(parameter.detach().clone() for parameter in mu_output)
             saturation["mu_output_grad_norm"] = torch.cat(
@@ -1788,28 +1957,36 @@ def build_fastdsac(
             ).norm()
         metrics = {"entropy": entropy.detach(), **(saturation or {})}
         if update_actor:
-            if not log_actor:
+            if use_scaler and not log_actor:
                 scaler.unscale_(actor_optimizer)
             actor_grad_norm = (
                 torch.nn.utils.clip_grad_norm_(actor.parameters(), actor_clip if actor_clip > 0 else float("inf"))
                 if args.use_grad_norm_clipping else torch.tensor(0.0, device=device)
             )
-            scaler.step(actor_optimizer)
+            if use_scaler:
+                scaler.step(actor_optimizer)
+            else:
+                actor_optimizer.step()
             metrics.update(actor_grad_norm=actor_grad_norm.detach(), actor_loss=actor_loss.detach())
         if update_alpha:
-            scaler.unscale_(alpha_optimizer)
+            if use_scaler:
+                scaler.unscale_(alpha_optimizer)
             alpha_grad_norm = (
                 torch.nn.utils.clip_grad_norm_([log_alpha], alpha_clip if alpha_clip > 0 else float("inf"))
                 if args.use_grad_norm_clipping else torch.tensor(0.0, device=device)
             )
-            scaler.step(alpha_optimizer)
+            if use_scaler:
+                scaler.step(alpha_optimizer)
+            else:
+                alpha_optimizer.step()
             metrics.update(alpha_grad_norm=alpha_grad_norm.detach(), alpha_loss=alpha_loss.detach())
         if log_actor:
             metrics["mu_output_update_norm"] = torch.cat([
                 (parameter.detach() - before).float().flatten()
                 for parameter, before in zip(mu_output, mu_output_before)
             ]).norm()
-        scaler.update()
+        if use_scaler:
+            scaler.update()
         return metrics
 
     @torch.no_grad()
@@ -1857,6 +2034,7 @@ def build_fastdsac(
     def update(
         data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False,
         log_actor=False, critic_step=None, schedule=None, agent_steps=None,
+        actor_observations=None, td_feedback=None,
     ):
         # update_index is zero-based within the current num_updates block.
         if logs_dict is None:
@@ -1878,8 +2056,11 @@ def build_fastdsac(
         critic_logs, per_td_errors, target = update_main(
             data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards
         )
-        meanstd["mean_std1"] = critic_logs["mean_std1"]
-        meanstd["mean_std2"] = critic_logs["mean_std2"]
+        if td_feedback is not None:
+            td_feedback(target[-1])
+        # Clone outside torch.compile so CUDAGraphs (reduce-overhead) never alias state across steps.
+        meanstd["mean_std1"] = critic_logs["mean_std1"].clone()
+        meanstd["mean_std2"] = critic_logs["mean_std2"].clone()
         logs_dict.update(critic_logs)
         if priority_feedback is not None:
             priority_feedback(data, per_td_errors)
@@ -1911,8 +2092,9 @@ def build_fastdsac(
         if actor_due or alpha_due:
             diagnostics = log_actor and actor_due
             policy_update = update_pol_diagnostics if diagnostics else update_pol
+            policy_data = data if actor_observations is None else {"observations": normalize_obs(actor_observations)}
             logs_dict.update(policy_update(
-                data, update_actor=actor_due, update_alpha=alpha_due, log_actor=diagnostics
+                policy_data, update_actor=actor_due, update_alpha=alpha_due, log_actor=diagnostics
             ))
         if target_due:
             soft_update(qnet, qnet_target, args.tau)
