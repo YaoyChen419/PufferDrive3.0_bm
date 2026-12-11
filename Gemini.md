@@ -123,3 +123,31 @@
 | `replay_prescreen_ema_beta` | `0.25` | 最大已访问 TD 的 EMA 新值权重，范围 `(0, 1]` |
 | `replay_prescreen_threshold_scale` | `0.05` | EMA 阈值倍数，有限且 `>= 0` |
 | `replay_prescreen_min_utd_scale` | `0.25` | 更新预算缩放下界，范围 `(0, 1]` |
+
+## 2026-12-11：Compact Replay、Critic LayerNorm 与稳定性诊断
+
+### 新增／改动与实现功能
+
+- `replay_compact_next_obs=false` 沿用完整下一步观测存储。开启后不分配 `next_observations`，`dones` 和 `truncations` 使用 `torch.bool`；对外采样仍返回原有整数标志位。单步与多步均保存 `int64 step_ids`，collector 同步开启步数追踪，恢复训练时从已保存步号继续。
+- Compact Replay 保存每个 agent 的最新真实下一步观测。写入新帧前，将上一帧需要独立保存的下一步观测放入边界表；`int32 boundary_ptr` 初始为 `-1`。采样按最新帧、边界表、下一槽位的顺序取观测，多步采样使用实际结束位置。
+- 边界包含截断、终止、步号不连续，以及下一观测与新帧观测不一致。终止帧虽不参与 bootstrap，采样仍会返回其真实观测，因此也需要保存。边界表初始容量为 `max(n_env * 2, int(n_env * buffer_size * 0.04))`。槽位覆盖时释放旧边界，通过环形顺序选择空位；`boundary_owners` 记录占用。密集边界耗尽容量时扩容，避免覆盖有效数据。固定 4% 容量无法对任意边界密度保证无损，显存收益随实际边界密度变化。
+- 所有新增状态进入 `_checkpoint_fields`，扩容后的边界表也可恢复。`rl.py` 的启动预估计入单份观测、最新观测、初始边界表、占用表、指针、布尔标志、步号和写入位置；密集边界导致的后续扩容额外占用显存。示例为 8 个 agent、512 槽、824 维 BF16 观测：完整存储 `13615232` 字节，compact 初始存储 `7139952` 字节，下降 `47.56%`。此比例为张量存储量，不代表训练总显存。
+- `critic_head_layer_norm=true` 在 Critic 的 `net`、`mu`、`std` 隐藏 Linear 与 GELU 之间加入 LayerNorm，最终输出层保持原结构。关闭时保留原层序和权重 key。共享与独立 Critic 均通过现有构建入口传入；checkpoint 校验检查开关与权重结构，并兼容原 compact head 层序识别。LayerNorm 可约束中间特征尺度；长训练梯度尖峰的实际改善仍需训练数据确认。
+- 仅 `log_target=true` 时计算 `q_signed_td_mean = 0.5 * (td1.float().mean() + td2.float().mean())` 与 `q_twin_diff_mean = (qf1.float() - qf2.float()).abs().mean()`，沿用 `losses/fastdsac/` 日志入口。前者为目标 Q 减在线 Q 的平均值，正值表示在线 Q 相对目标偏低；后者为双 Q 平均绝对差。
+- 温度优化器更新后，用命名常量 `LOG_ALPHA_MIN=-12.0`、`LOG_ALPHA_MAX=2.0` 夹紧 `log_alpha`，包括 AMP scaler 路径，限制 `alpha` 约在 `[6e-6, 7.4]`。
+- YAML、配置 schema 和 BaseArgs 的 `policy_noise` 默认值统一为 `null`，目标动作使用原分布采样。显式正数继续使用现有截断逻辑。原 `0.001` 在两维动作下仅 `-log(clip)` 部分就贡献约 `+13.82` 的 log_prob；改默认值消除该来源。此项按本次要求改变默认训练行为，已有 checkpoint 中显式保存的值继续恢复。
+- `Actor.__init__` 的 `log_std_init` 默认值由笔误 `--3` 修正为 `-3.0`；训练中显式传入的配置值继续生效。
+
+### 新增配置项速查（`fastdsac.*`）
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `replay_compact_next_obs` | `false` | 开启下一步观测复用与稀疏边界存储；边界密集时自动扩容 |
+| `critic_head_layer_norm` | `false` | 在 Critic 隐藏 Linear 后加入 LayerNorm |
+| `policy_noise` | `null` | 调整默认值；显式正数保留目标动作截断，`0` 等同关闭 |
+
+### 本地验证
+
+本次本地文件为 `tests/unit_tests/test_fastdsac_stability_local.py`，不提交或推送。覆盖随机混合轨迹中的连续步、终止、截断、跳步、单帧、环形覆盖及 `n_steps=1/3`，逐元素比较完整采样结果；同时覆盖边界表扩容、序列化恢复、初始字节预估与实际张量字节数、LayerNorm 权重结构校验、日志轮诊断、温度夹紧及目标动作截断的 log_prob 偏移。
+
+CUDA 下对 compact head 与 LayerNorm 各开关组合运行 `torch.compile(fullgraph=True)`，分别使用 `default` 和 `reduce-overhead`，连续三轮前向与反向，检查 graph break 为空且唯一图数量为 1。使用已有 `/home/cyy/projects/PufferDrive/.venv` 的 PyTorch `2.13.0+cu130`；当前 checkout 没有 `.venv`。本次检查不包含长时间训练或 24G 整体启动占用测量。

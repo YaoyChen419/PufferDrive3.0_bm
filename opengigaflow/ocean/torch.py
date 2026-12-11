@@ -594,6 +594,7 @@ def describe_fastdsac_network(learner):
         "critic_obs_encoder": describe(getattr(first_branch, "obs_encoder", None)),
         "critic_action_encoder": describe(getattr(first_branch, "action_encoder", None)),
         "compact_heads": bool(learner.args.compact_heads),
+        "critic_head_layer_norm": bool(learner.args.critic_head_layer_norm),
         "critic_backbone": learner.args.critic_backbone,
         "critic_obs_embed_dim": int(learner.args.critic_obs_embed_dim),
         "critic_action_embed_dim": int(learner.args.critic_action_embed_dim),
@@ -641,7 +642,7 @@ def build_fastdsac_drive(env, policy_config, args, device):
         head_act_dim = args.critic_action_embed_dim or n_act
         head = head_cls(
             head_obs_dim, head_act_dim, args.critic_hidden_dim, args.v_min, args.v_max, device,
-            compact_head=args.compact_heads,
+            compact_head=args.compact_heads, head_layer_norm=args.critic_head_layer_norm,
         )
         return FastDSACDriveCritic(
             backbone, head, fp32_heads, action_encoder=action_encoder, obs_encoder=obs_encoder

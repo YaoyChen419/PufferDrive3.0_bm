@@ -1727,7 +1727,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     action_high = torch.as_tensor(collector.action_space.high, device=collector.device)
     collect_affinity = hasattr(vecenv, "bind_driver_thread")
     timing_stream = torch.cuda.current_stream(collector.device) if monitor.peak_flops_per_second is not None else None
-    step_base = int(replay.step_ids.max().item()) + 1 if args.num_steps > 1 and start_round else -1
+    step_base = int(replay.step_ids.max().item()) + 1 if (args.num_steps > 1 or args.replay_compact_next_obs) and start_round else -1
     collector.reset(config["train"]["seed"], step_base=step_base)
     profile = monitor.profile
     log_interval_seconds = config["fastdsac"].get("log_interval_seconds", FASTDSAC_LOG_INTERVAL_SECONDS)
@@ -1907,7 +1907,7 @@ def resolve_fastdsac_settings(config, defaults):
         "actor_update_interval", "alpha_update_interval", "target_update_interval",
         "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "target_entropy_end",
         "target_entropy_anneal_steps", "target_entropy_anneal_start_frac", "reward_scale", "sigma_ema_decay",
-        "action_distribution", "critic_clip_actions", "critic_backbone", "compact_heads", "weight_decay",
+        "action_distribution", "critic_clip_actions", "critic_backbone", "compact_heads", "critic_head_layer_norm", "replay_compact_next_obs", "weight_decay",
         "critic_pal_enabled", "critic_pal_alpha", "critic_pal_min_td", "critic_pal_max_weight",
         "replay_prescreen_enabled",
         "replay_prescreen_oversample_factor",
@@ -1993,7 +1993,7 @@ def train_fastdsac(args, logger=None):
 
     width_fields = ("actor_hidden_dim", "critic_hidden_dim")
     embed_fields = ("critic_obs_embed_dim", "critic_action_embed_dim")
-    network_fields = (*width_fields, *embed_fields, "critic_backbone", "compact_heads")
+    network_fields = (*width_fields, *embed_fields, "critic_backbone", "compact_heads", "critic_head_layer_norm", "replay_compact_next_obs")
     explicit = {arg.partition("=")[0].lstrip("+") for arg in sys.argv[1:] if "=" in arg}
     width_source = {key: "CLI" if f"fastdsac.{key}" in explicit else "fastdsac config" for key in width_fields}
     saved_args = None
@@ -2086,7 +2086,7 @@ def train_fastdsac(args, logger=None):
 
         if num_steps > learner_args.buffer_size:
             raise opengigaflow.APIUsageError("fastdsac.num_steps must not exceed the replay buffer size")
-        collector = FastDSACCollector(vecenv, device, track_steps=num_steps > 1)
+        collector = FastDSACCollector(vecenv, device, track_steps=num_steps > 1 or learner_args.replay_compact_next_obs)
         n_obs = vecenv.single_observation_space.shape[0]
         n_act = vecenv.single_action_space.shape[0]
         observation_dtype = getattr(torch, train_config["rollout_dtype"])
@@ -2097,6 +2097,13 @@ def train_fastdsac(args, logger=None):
             learner_args.buffer_size * (2 * n_obs * observation_bytes + (n_act + 1) * float_bytes + 2 * flag_bytes)
             + 2 * flag_bytes
         )
+        if learner_args.replay_compact_next_obs:
+            slots = vecenv.num_agents * learner_args.buffer_size
+            capacity = max(vecenv.num_agents * 2, int(slots * 0.04))
+            replay_bytes += -slots * (n_obs * observation_bytes + 2 * flag_bytes) + slots * (2 + 4)
+            replay_bytes += (vecenv.num_agents + capacity) * n_obs * observation_bytes + capacity * flag_bytes + flag_bytes
+            if num_steps == 1:
+                replay_bytes += slots * flag_bytes
         if num_steps > 1:
             replay_bytes += vecenv.num_agents * learner_args.buffer_size * flag_bytes + num_steps * (flag_bytes + float_bytes)
         if per["enabled"]:
@@ -2114,6 +2121,7 @@ def train_fastdsac(args, logger=None):
         replay_args = (vecenv.num_agents, learner_args.buffer_size, n_obs, n_act, device)
         replay_options = dict(
             observation_dtype=observation_dtype, n_steps=num_steps, gamma=learner_args.gamma,
+            replay_compact_next_obs=learner_args.replay_compact_next_obs,
             reward_transform=normalize_training_rewards if train_config["normalize_rewards"] else None,
         )
         if learner_args.replay_prescreen_enabled:

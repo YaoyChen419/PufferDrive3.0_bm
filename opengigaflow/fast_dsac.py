@@ -17,6 +17,9 @@ from torch.amp import GradScaler, autocast
 from torch.distributions import Independent, Normal, TanhTransform
 
 
+LOG_ALPHA_MIN = -12.0
+LOG_ALPHA_MAX = 2.0
+
 PRESCREEN_UNVISITED_SCORE = 1e6
 PRESCREEN_EVENT_SCORE = 1e5
 PRESCREEN_LEAK_SCORE = 2e5
@@ -145,6 +148,7 @@ class GaussianQNetwork(nn.Module):
         device: torch.device = None,
         *,
         compact_head: bool = False,
+        head_layer_norm: bool = False,
     ):
         super().__init__()
         if compact_head:
@@ -168,6 +172,15 @@ class GaussianQNetwork(nn.Module):
                 nn.GELU(),
                 nn.Linear(hidden_dim // 4, 1, device=device),
             )
+        if head_layer_norm:
+            for name in ("net", "mu", "std"):
+                original = list(getattr(self, name))
+                layers = [component for index, layer in enumerate(original) for component in (
+                    (layer, nn.LayerNorm(layer.out_features, device=device))
+                    if isinstance(layer, nn.Linear) and index + 1 < len(original)
+                    and isinstance(original[index + 1], nn.GELU) else (layer,)
+                )]
+                setattr(self, name, nn.Sequential(*layers))
         self.v_min = v_min
         self.v_max = v_max
 
@@ -194,6 +207,7 @@ class Critic(nn.Module):
         device: torch.device = None,
         *,
         compact_head: bool = False,
+        head_layer_norm: bool = False,
     ):
         super().__init__()
         self.qnet1 = GaussianQNetwork(
@@ -204,6 +218,7 @@ class Critic(nn.Module):
             v_max=v_max,
             device=device,
             compact_head=compact_head,
+            head_layer_norm=head_layer_norm,
         )
         self.qnet2 = GaussianQNetwork(
             n_obs=n_obs,
@@ -213,6 +228,7 @@ class Critic(nn.Module):
             v_max=v_max,
             device=device,
             compact_head=compact_head,
+            head_layer_norm=head_layer_norm,
         )
         self.device = device
 
@@ -230,7 +246,7 @@ class Actor(nn.Module):
         hidden_dim: int,
         std_min: float = -5,
         std_max: float = 0.5,
-        log_std_init: float = --3,
+        log_std_init: float = -3.0,
         device: torch.device = None,
         *,
         compact_head: bool = False,
@@ -430,7 +446,7 @@ class BaseArgs:
     log_std_init: float | list[float] = 0.0
 
     # Mean-centered truncation radius used by FastDSAC (None or 0 disables target truncation)
-    policy_noise: float | None = 0.001
+    policy_noise: float | None = None
 
     use_nact: bool = True
     target_entropy: float | None = None
@@ -446,6 +462,8 @@ class BaseArgs:
     critic_obs_embed_dim: int = 0
     critic_action_embed_dim: int = 0
     actor_hidden_dim: int = 512
+    replay_compact_next_obs: bool = False
+    critic_head_layer_norm: bool = False
     compact_heads: bool = False
     use_cdq: bool = True
     bias: float = 0.1
@@ -644,7 +662,23 @@ def _validate_checkpoint_model_settings(settings, model):
             if not widths:
                 raise ValueError(f"Cannot recover FastDSAC {field} from checkpoint weights")
             settings[field] = widths.pop()
-    _validate_checkpoint_compact_heads(settings, actor_weights, critic_weights, q_head_prefixes)
+    has_norm = any(f"{prefix}net.1.weight" in critic_weights for prefix in q_head_prefixes)
+    if bool(settings.get("critic_head_layer_norm", False)) != has_norm:
+        raise ValueError("FastDSAC checkpoint critic_head_layer_norm does not match weights")
+    layout_weights = dict(critic_weights)
+    if has_norm:
+        for prefix in q_head_prefixes:
+            for name in ("net", "mu", "std"):
+                stem = f"{prefix}{name}."
+                for key in list(layout_weights):
+                    if key.startswith(stem):
+                        del layout_weights[key]
+                for key, value in critic_weights.items():
+                    if key.startswith(stem):
+                        index, suffix = key[len(stem):].split(".", 1)
+                        if int(index) % 3 == 0:
+                            layout_weights[f"{stem}{int(index) // 3 * 2}.{suffix}"] = value
+    _validate_checkpoint_compact_heads(settings, actor_weights, layout_weights, q_head_prefixes)
     obs_encoder_in = _validate_checkpoint_critic_encoder(
         settings, critic_weights, branch_prefixes, critic_keys, "critic_obs_embed_dim", "obs_encoder"
     )
@@ -688,6 +722,7 @@ class SimpleReplayBuffer(nn.Module):
         device=None,
         *,
         observation_dtype: torch.dtype = torch.float32,
+        compact_next_obs: bool = False,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
@@ -721,13 +756,14 @@ class SimpleReplayBuffer(nn.Module):
         self.rewards = torch.zeros(
             (n_env, buffer_size), device=device, dtype=torch.float
         )
-        self.dones = torch.zeros((n_env, buffer_size), device=device, dtype=torch.long)
+        self.dones = torch.zeros((n_env, buffer_size), device=device, dtype=torch.bool if compact_next_obs else torch.long)
         self.truncations = torch.zeros(
-            (n_env, buffer_size), device=device, dtype=torch.long
+            (n_env, buffer_size), device=device, dtype=torch.bool if compact_next_obs else torch.long
         )
-        self.next_observations = torch.zeros(
-            (n_env, buffer_size, n_obs), device=device, dtype=observation_dtype
-        )
+        if not compact_next_obs:
+            self.next_observations = torch.zeros(
+                (n_env, buffer_size, n_obs), device=device, dtype=observation_dtype
+            )
         if asymmetric_obs:
             if self.playground_mode:
                 # Only store the privileged part of observations (n_critic_obs - n_obs)
@@ -1073,18 +1109,30 @@ class FastDSACReplay(SimpleReplayBuffer):
 
     def __init__(
         self, n_env, buffer_size, n_obs, n_act, device, *, observation_dtype=torch.float32,
-        n_steps=1, gamma=0.99, reward_transform=None,
+        n_steps=1, gamma=0.99, reward_transform=None, replay_compact_next_obs=False,
     ):
         super().__init__(
             n_env, buffer_size, n_obs, n_act, n_obs, device=device, observation_dtype=observation_dtype,
-            n_steps=n_steps, gamma=gamma,
+            n_steps=n_steps, gamma=gamma, compact_next_obs=replay_compact_next_obs,
         )
         self.reward_transform = reward_transform
-        if n_steps > 1:
+        self.replay_compact_next_obs = replay_compact_next_obs
+        if replay_compact_next_obs:
+            capacity = max(n_env * 2, int(n_env * buffer_size * 0.04))
+            self.latest_next_observations = torch.zeros((n_env, n_obs), device=device, dtype=observation_dtype)
+            self.boundary_next_observations = torch.zeros((capacity, n_obs), device=device, dtype=observation_dtype)
+            self.boundary_ptr = torch.full((n_env, buffer_size), -1, device=device, dtype=torch.int32)
+            self.boundary_owners = torch.full((capacity,), -1, device=device, dtype=torch.long)
+            self.boundary_write_pos = torch.zeros((), device=device, dtype=torch.long)
+            self._checkpoint_fields = tuple(field for field in self._checkpoint_fields if field != "next_observations") + (
+                "latest_next_observations", "boundary_next_observations", "boundary_ptr", "boundary_owners", "boundary_write_pos",
+            )
+        if n_steps > 1 or replay_compact_next_obs:
             self.step_ids = torch.full((n_env, buffer_size), -1, dtype=torch.long, device=device)
+            self._checkpoint_fields += ("step_ids",)
+        if n_steps > 1:
             self.window_offsets = torch.arange(n_steps, device=device)
             self.reward_discounts = gamma ** self.window_offsets
-            self._checkpoint_fields += ("step_ids",)
         self.write_positions = torch.zeros(n_env, dtype=torch.long, device=device)
         self.valid_counts = torch.zeros(n_env, dtype=torch.long, device=device)
         self.active_agent_ids = torch.empty(0, dtype=torch.long, device=device)
@@ -1096,7 +1144,10 @@ class FastDSACReplay(SimpleReplayBuffer):
 
     def restore_checkpoint_state(self, state):
         for field in self._checkpoint_fields:
-            getattr(self, field).copy_(state[field])
+            if field in ("boundary_next_observations", "boundary_owners"):
+                setattr(self, field, state[field].to(self.device).clone())
+            else:
+                getattr(self, field).copy_(state[field])
         # Rebuild host layout metadata once during restore, outside the sampling path.
         self.active_agent_set = set(self.valid_counts.cpu().nonzero().flatten().tolist())
         self.active_agent_ids = torch.tensor(sorted(self.active_agent_set), dtype=torch.long, device=self.device)
@@ -1118,17 +1169,53 @@ class FastDSACReplay(SimpleReplayBuffer):
         ids = torch.as_tensor(agent_ids, device=self.device)
         positions = self.write_positions[ids]
         successor = transitions["next"]
+        if self.replay_compact_next_obs:
+            self._preserve_boundaries(ids, positions, transitions)
         self.observations[ids, positions] = transitions["observations"].to(self.observations.dtype)
         self.actions[ids, positions] = transitions["actions"]
-        self.next_observations[ids, positions] = successor["observations"].to(self.next_observations.dtype)
+        if self.replay_compact_next_obs:
+            self.latest_next_observations[ids] = successor["observations"].to(self.observations.dtype)
+        else:
+            self.next_observations[ids, positions] = successor["observations"].to(self.next_observations.dtype)
         self.rewards[ids, positions] = successor["rewards"]
-        self.dones[ids, positions] = successor["dones"]
-        self.truncations[ids, positions] = successor["truncations"]
-        if self.n_steps > 1:
+        self.dones[ids, positions] = successor["dones"].to(self.dones.dtype)
+        self.truncations[ids, positions] = successor["truncations"].to(self.truncations.dtype)
+        if self.n_steps > 1 or self.replay_compact_next_obs:
             self.step_ids[ids, positions] = transitions["step_ids"]
         self.write_positions[ids] = (positions + 1) % self.buffer_size
         self.valid_counts[ids] = (self.valid_counts[ids] + 1).clamp_max(self.buffer_size)
         return ids, positions
+
+    def _preserve_boundaries(self, ids, positions, transitions):
+        old_ptr = self.boundary_ptr[ids, positions].long()
+        self.boundary_owners[old_ptr[old_ptr >= 0]] = -1
+        self.boundary_ptr[ids, positions] = -1
+        previous = (positions - 1) % self.buffer_size
+        # Preserve terminal successors too: gather exposes them even without bootstrap.
+        mismatch = (self.latest_next_observations[ids] != transitions["observations"].to(self.observations.dtype)).any(-1)
+        needed = (self.valid_counts[ids] > 0) & (previous != positions) & (
+            self.truncations[ids, previous] | self.dones[ids, previous] | mismatch
+            | (transitions["step_ids"] != self.step_ids[ids, previous] + 1))
+        boundary_ids = ids[needed]
+        boundary_positions = previous[needed]
+        count = boundary_ids.numel()
+        if count == 0:
+            return
+        capacity = self.boundary_owners.numel()
+        order = (torch.arange(capacity, device=self.device) + self.boundary_write_pos) % capacity
+        free = order[self.boundary_owners[order] < 0]
+        if free.numel() < count:
+            growth = max(capacity, count - free.numel())
+            self.boundary_next_observations = torch.cat((self.boundary_next_observations,
+                self.observations.new_zeros((growth, self.n_obs))))
+            self.boundary_owners = torch.cat((self.boundary_owners,
+                torch.full((growth,), -1, device=self.device, dtype=torch.long)))
+            free = torch.cat((free, torch.arange(capacity, capacity + growth, device=self.device)))
+        slots = free[:count]
+        self.boundary_next_observations[slots] = self.latest_next_observations[boundary_ids]
+        self.boundary_owners[slots] = boundary_ids * self.buffer_size + boundary_positions
+        self.boundary_ptr[boundary_ids, boundary_positions] = slots.to(torch.int32)
+        self.boundary_write_pos.add_(count).remainder_(self.boundary_owners.numel())
 
     def _sample_layout(self, batch_size):
         if self._active_agent_ids_dirty:
@@ -1192,15 +1279,23 @@ class FastDSACReplay(SimpleReplayBuffer):
             if self.reward_transform is not None:
                 rewards = self.reward_transform(rewards)
 
+        if self.replay_compact_next_obs:
+            ptr = self.boundary_ptr[ids, end_positions].long()
+            latest = end_positions == (self.write_positions[ids] - 1) % self.buffer_size
+            next_observations = torch.where(latest.unsqueeze(-1), self.latest_next_observations[ids],
+                torch.where((ptr >= 0).unsqueeze(-1), self.boundary_next_observations[ptr.clamp_min(0)],
+                    self.observations[ids, (end_positions + 1) % self.buffer_size]))
+        else:
+            next_observations = self.next_observations[ids, end_positions]
         batch = TensorDict(
             {
                 "observations": self.observations[ids, positions].flatten(0, 1).float(),
                 "actions": self.actions[ids, positions].flatten(0, 1),
                 "next": {
-                    "observations": self.next_observations[ids, end_positions].flatten(0, 1).float(),
+                    "observations": next_observations.flatten(0, 1).float(),
                     "rewards": rewards,
-                    "dones": dones,
-                    "truncations": self.truncations[ids, end_positions].flatten(),
+                    "dones": dones.long(),
+                    "truncations": self.truncations[ids, end_positions].flatten().long(),
                 },
             },
             batch_size=[dones.numel()],
@@ -1894,7 +1989,10 @@ def build_fastdsac(
             "mean_std1": mean_std1.detach(),
             "mean_std2": mean_std2.detach(),
             **priority_metrics,
-        }, per_td_errors, (bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost, td_scores)
+        }, per_td_errors, (
+            bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost, td_scores,
+            td1, td2, qf1.detach(), qf2.detach(),
+        )
 
 
     def update_pol(data, *, update_actor, update_alpha, log_actor=False):
@@ -1979,6 +2077,8 @@ def build_fastdsac(
                 scaler.step(alpha_optimizer)
             else:
                 alpha_optimizer.step()
+            with torch.no_grad():
+                log_alpha.clamp_(LOG_ALPHA_MIN, LOG_ALPHA_MAX)
             metrics.update(alpha_grad_norm=alpha_grad_norm.detach(), alpha_loss=alpha_loss.detach())
         if log_actor:
             metrics["mu_output_update_norm"] = torch.cat([
@@ -2057,7 +2157,7 @@ def build_fastdsac(
             data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards
         )
         if td_feedback is not None:
-            td_feedback(target[-1])
+            td_feedback(target[5])
         # Clone outside torch.compile so CUDAGraphs (reduce-overhead) never alias state across steps.
         meanstd["mean_std1"] = critic_logs["mean_std1"].clone()
         meanstd["mean_std2"] = critic_logs["mean_std2"].clone()
@@ -2068,9 +2168,14 @@ def build_fastdsac(
             elapsed_steps = (global_step + 1) * args.num_envs if agent_steps is None else agent_steps
             target_entropy_tensor.fill_(args.current_target_entropy(target_entropy, elapsed_steps))
         if log_target:
-            bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost, td_scores = target
+            (
+                bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost, td_scores,
+                td1, td2, qf1_detached, qf2_detached,
+            ) = target
             if td_scores is not None:
                 logs_dict["critic_td_norm_p95"] = torch.quantile(td_scores, 0.95).detach()
+            logs_dict["q_signed_td_mean"] = 0.5 * (td1.float().mean() + td2.float().mean())
+            logs_dict["q_twin_diff_mean"] = (qf1_detached.float() - qf2_detached.float()).abs().mean()
             logs_dict["target_entropy"] = target_entropy_tensor.detach().clone()
             no_bootstrap = ~bootstrap.bool()
             bootstrap_count = bootstrap.sum()
