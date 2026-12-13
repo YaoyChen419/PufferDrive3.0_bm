@@ -261,6 +261,9 @@ policy:
   # Fused CUDA kernels for the per-slot encoders and their max-pool (same bf16 math, fewer activation bytes)
   fused_slot_encoder: true
   action_type: continuous
+  # Optional bounds on continuous PPO Gaussian std (null keeps unbounded softplus(scale) + 1e-4).
+  continuous_std_min: null
+  continuous_std_max: null
 train:
   seed: 42
   # Filename of the final model copy written into train.data_dir when training ends.

@@ -319,6 +319,8 @@ class DrivePolicyConfig:
     fp32_heads: bool = MISSING
     fused_slot_encoder: bool = False
     action_type: ActionType = MISSING
+    continuous_std_min: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
+    continuous_std_max: float | None = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=None)
 
 
 @dataclass
@@ -754,6 +756,11 @@ def _validate_cross_field_constraints(config, context):
 
 def validate_opengigaflow_config(config, context) -> None:
     _validate_field_constraints(config, OpenGigaFlowConfig, context)
+    policy = config.get("policy", {})
+    std_min = policy.get("continuous_std_min")
+    std_max = policy.get("continuous_std_max")
+    if std_min is not None and std_max is not None and std_min > std_max:
+        _raise_config_error(context, "policy.continuous_std_min", "must be <= policy.continuous_std_max")
     fastdsac = config.get("fastdsac", {})
     if fastdsac.get("enabled"):
         for name in ("actor_hidden_dim", "critic_hidden_dim"):
@@ -767,8 +774,8 @@ def validate_opengigaflow_config(config, context) -> None:
         if q_low >= q_high:
             _raise_config_error(context, "fastdsac.v_min", "Q lower bound must be less than upper bound")
         for legacy, alias, default in (
-            ("actor_learning_rate", "actor_lr", None), ("num_steps", "n_step", 1),
-            ("v_min", "qf_min", -250.0), ("v_max", "qf_max", 250.0),
+            ("actor_learning_rate", "actor_lr", None), ("num_steps", "n_step", 3),
+            ("v_min", "qf_min", -100.0), ("v_max", "qf_max", 100.0),
         ):
             if fastdsac[alias] is not None and fastdsac[legacy] not in (default, fastdsac[alias]):
                 _raise_config_error(context, f"fastdsac.{alias}", f"conflicts with fastdsac.{legacy}")

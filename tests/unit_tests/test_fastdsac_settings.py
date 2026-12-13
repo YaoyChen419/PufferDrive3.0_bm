@@ -84,11 +84,17 @@ def test_legacy_and_explicit_defaults():
     validate_opengigaflow_config(config, "test")
     base = BaseArgs()
     args = replace(base, **rl.resolve_fastdsac_settings(config["fastdsac"], base))
-    assert (args.batch_size, args.num_updates, args.learning_starts) == (32768, 2, 126)
-    assert (args.tau, args.gamma, args.num_steps) == (0.1, 0.999, 1)
-    assert args.utd is None and args.auto_alpha
+    assert (args.batch_size, args.num_updates, args.learning_starts) == (16384, 2, 16)
+    assert (args.tau, args.gamma, args.num_steps) == (0.005, 0.999, 3)
+    assert args.utd == 2.0 and args.auto_alpha
     assert (args.initial_alpha, args.actor_learning_rate, args.critic_learning_rate, args.alpha_lr) == (
-        0.0001, 0.0003, 0.0003, 0.0003
+        0.001, 0.0002, 0.0003, 0.0005
+    )
+    assert (args.action_distribution, args.critic_clip_actions, args.critic_obs_embed_dim) == (
+        "tanh_mean_gaussian", True, 512
+    )
+    assert (args.critic_td_filter_enabled, args.critic_td_filter_drop_fraction, args.critic_td_filter_leak_fraction) == (
+        True, 0.5, 0.05
     )
 
 

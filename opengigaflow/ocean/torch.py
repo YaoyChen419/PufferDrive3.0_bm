@@ -272,6 +272,8 @@ class Drive(nn.Module):
         critic_head_layer_norm: bool = False,
         fp32_heads: bool = False,
         fused_slot_encoder: bool = False,
+        continuous_std_min: float | None = None,
+        continuous_std_max: float | None = None,
     ):
         super().__init__()
 
@@ -327,6 +329,16 @@ class Drive(nn.Module):
         self.critic_head = build_mlp_head(
             backbone_out_dim, critic_hidden_size, critic_num_layers, critic_head_layer_norm, 1, 1
         )
+        if (
+            continuous_std_min is not None
+            and continuous_std_max is not None
+            and continuous_std_min > continuous_std_max
+        ):
+            raise ValueError(
+                f"continuous_std_min ({continuous_std_min}) must be <= continuous_std_max ({continuous_std_max})"
+            )
+        self.continuous_std_min = continuous_std_min
+        self.continuous_std_max = continuous_std_max
         self.fp32_heads = fp32_heads
 
     def forward(self, observations):
@@ -345,6 +357,8 @@ class Drive(nn.Module):
                 params = self.actor_head(actor_hidden)
                 loc, scale = torch.split(params, self.action_dim, dim=1)
                 std = torch.nn.functional.softplus(scale) + 1e-4
+                if self.continuous_std_min is not None or self.continuous_std_max is not None:
+                    std = torch.clamp(std, min=self.continuous_std_min, max=self.continuous_std_max)
                 actions = torch.distributions.Normal(loc, std)
             else:
                 actions = self.actor_head(actor_hidden)
