@@ -393,58 +393,58 @@ eval:
 
 fastdsac:
   enabled: false
-  action_distribution: gaussian
-  critic_clip_actions: false
+  action_distribution: tanh_mean_gaussian
+  critic_clip_actions: true
   actor_hidden_dim: 512
   critic_hidden_dim: 1024
   critic_backbone: shared  # shared or independent per Q network
   # Optional Drive Critic feature-action alignment projections (Linear -> LayerNorm -> GELU); 0 or null keeps raw dims.
-  critic_obs_embed_dim: null
+  critic_obs_embed_dim: 512
   critic_action_embed_dim: 128
   replay_compact_next_obs: false
   critic_head_layer_norm: false
   compact_heads: false  # true uses 1-layer Actor/Critic heads instead of 3-layer heads on top of DriveBackbone
   backbone_layer_norm: true
-  checkpoint_format: full
-  log_interval_seconds: 2.0  # Minimum wall-clock seconds between FastDSAC logging/diagnostic rounds.
+  checkpoint_format: weights
+  log_interval_seconds: 11.0  # Minimum wall-clock seconds between FastDSAC logging/diagnostic rounds.
   # Optional agent-step override for FastDSAC runs. Null uses train.total_timesteps for new runs.
   # Resume uses the saved budget. The learner rounds up to a full collection round.
   total_timesteps: null
-  batch_size: 32768  # Transitions per Critic update.
-  buffer_size: null
+  batch_size: 16384  # Transitions per Critic update.
+  buffer_size: 256
   actor_learning_rate: null  # Optional constant Actor learning rate for new runs.
   gamma: 0.999
-  # Number of consecutive rewards per TD target. Use 3 for the first multi-step comparison.
-  num_steps: 1
+  # Number of consecutive rewards per TD target.
+  num_steps: 3
   # Log standard deviation of the Gaussian actor in normalized action units.
   log_std_min: -5.0
   log_std_max: 0.0
   log_std_init: -2.0
   policy_noise: null  # Mean-centered target action radius; null or 0 disables target truncation.
-  v_min: -250.0  # Lower bound of the Critic Q mean.
-  v_max: 250.0  # Upper bound of the Critic Q mean.
+  v_min: -100.0  # Lower bound of the Critic Q mean.
+  v_max: 100.0  # Upper bound of the Critic Q mean.
   # Null uses the legacy settings unless a target UTD is supplied.
-  utd: null
+  utd: 2.0
   num_updates: null
-  learning_starts: null
+  learning_starts: 16
   actor_update_interval: null
   alpha_update_interval: null
   target_update_interval: null
-  target_tau: null
-  actor_lr: null
-  critic_lr: null
-  alpha_lr: null
-  actor_lr_end: null
-  critic_lr_end: null
+  target_tau: 0.005
+  actor_lr: 0.0002
+  critic_lr: 0.0003
+  alpha_lr: 0.0005
+  actor_lr_end: 0.00005
+  critic_lr_end: 0.0001
   alpha_lr_end: null
   bias: null
   sigma_ema_decay: null
-  reward_scale: null
-  initial_alpha: null
-  target_entropy: null
-  target_entropy_end: null
+  reward_scale: 5.0
+  initial_alpha: 0.001
+  target_entropy: -2.2
+  target_entropy_end: -3.2
   target_entropy_anneal_steps: null
-  target_entropy_anneal_start_frac: 0.0
+  target_entropy_anneal_start_frac: 0.75
   n_step: null
   qf_min: null
   qf_max: null
@@ -471,7 +471,7 @@ fastdsac:
   alpha_eps: null
   alpha_weight_decay: 0.0  # Never decay the scalar temperature log_alpha (null also resolves to 0.0).
   log_std_min_by_action: null
-  log_std_max_by_action: null
+  log_std_max_by_action: [-0.3, -1.2]
   log_std_init_by_action: null
   use_per: null
   auto_alpha: true
@@ -494,8 +494,8 @@ fastdsac:
   replay_prescreen_ema_beta: 0.25
   replay_prescreen_threshold_scale: 0.05
   replay_prescreen_min_utd_scale: 0.25
-  critic_td_filter_enabled: false
+  critic_td_filter_enabled: true
   critic_td_filter_drop_fraction: 0.5
-  critic_td_filter_leak_fraction: 0.0
+  critic_td_filter_leak_fraction: 0.05
   critic_td_filter_keep_events: true
   critic_td_filter_event_reward_threshold: 0.05
