@@ -27,6 +27,7 @@ from opengigaflow.ocean.cosim.arch import (
     SCENARIO_LENGTH_MARGIN_STEPS,
     checkpoint_config_path,
     load_checkpoint_config,
+    load_cosim_policy,
     shadow_env_kwargs,
 )
 from opengigaflow.ocean.cosim.goals import RouteGoalWindow, route_goals_from_xy
@@ -301,9 +302,6 @@ class OpenGigaFlowPlanner(AbstractPlanner):
     def _build(self, ego_state: EgoState) -> None:
         import torch
 
-        import opengigaflow.ocean.torch as drive_torch
-        import opengigaflow.pytorch
-
         init = self._initialization
         ex, ey = float(ego_state.center.x), float(ego_state.center.y)
 
@@ -350,15 +348,11 @@ class OpenGigaFlowPlanner(AbstractPlanner):
                 "Gigaflow spawning likely failed on this bin -- check for '[GIGAFLOW WARNING]'/'[ERROR]' in the "
                 "worker stdout; a map-only city bin without lane connectivity (exit_lanes) is the known cause."
             )
-        policy_kwargs = dict(cfg["policy"])
-        if torch.device(self._device).type == "cpu":
-            policy_kwargs["fused_slot_encoder"] = False  # CUDA-only kernels; CPU uses the reference path
-        policy = getattr(drive_torch, cfg.get("policy_name", "Drive"))(self._env, **policy_kwargs)
         checkpoint = _checkpoint_cache.get(str(self._checkpoint_path))
         if checkpoint is None:
             checkpoint = torch.load(self._checkpoint_path, map_location=self._device, weights_only=False)
             _checkpoint_cache[str(self._checkpoint_path)] = checkpoint
-        self._policy = opengigaflow.pytorch.load_policy_weights(policy, checkpoint).to(self._device).eval()
+        self._policy = load_cosim_policy(self._env, cfg, checkpoint, self._device)
 
         # the lane-graph route through the CaRL-corrected route roadblocks decides the shared stop-line elements
         from carl_nuplan.planning.simulation.planner.pdm_planner.utils.route_utils import (

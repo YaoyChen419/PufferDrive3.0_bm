@@ -50,12 +50,14 @@ CLEAN_EVAL_OVERRIDES = {
 
 
 def checkpoint_config_path(checkpoint):
-    """The config.yaml saved with a checkpoint: next to it, or one level up for models/model_*.pt."""
+    """Prefer config.yaml next to the checkpoint or one level up; otherwise read its embedded config."""
     checkpoint = Path(checkpoint).resolve()
     for candidate in (checkpoint.parent / "config.yaml", checkpoint.parents[1] / "config.yaml"):
         if candidate.exists():
             return candidate
-    raise FileNotFoundError(f"no config.yaml next to or one level above {checkpoint}")
+    if checkpoint.is_file():
+        return checkpoint
+    raise FileNotFoundError(f"no config.yaml next to or one level above {checkpoint}; checkpoint not found")
 
 
 # Settings of removed features: a config saved before the removal may carry them, but only with this value.
@@ -114,8 +116,45 @@ def drop_retired_settings(config):
 
 def load_checkpoint_config(config_path):
     """A checkpoint's saved run config without the settings of removed features."""
+    if Path(config_path).suffix == ".pt":
+        import torch
+
+        checkpoint = torch.load(config_path, map_location="cpu", weights_only=True)
+        config = checkpoint.get("config") if isinstance(checkpoint, dict) and "fastdsac_args" in checkpoint else None
+        if (
+            not isinstance(config, dict)
+            or not isinstance(config.get("policy"), dict)
+            or not isinstance(config.get("env"), dict)
+        ):
+            raise ValueError(
+                f"no config.yaml next to or one level above {config_path}; "
+                "expected FastDSAC config with policy and env"
+            )
+        return drop_retired_settings(config)
     with open(config_path) as config_file:
         return drop_retired_settings(yaml.safe_load(config_file))
+
+
+def load_cosim_policy(env, cfg, checkpoint, device):
+    """Restore the evaluation actor using the checkpoint's algorithm and saved architecture."""
+    import torch
+
+    import opengigaflow.ocean.torch as drive_torch
+    from opengigaflow.pytorch import load_policy_weights
+
+    policy_kwargs = dict(cfg["policy"])
+    if torch.device(device).type == "cpu":
+        policy_kwargs["fused_slot_encoder"] = False  # CUDA-only kernels; CPU uses the reference path
+    if isinstance(checkpoint, dict) and "fastdsac_args" in checkpoint:
+        from opengigaflow.fast_dsac import BaseArgs
+
+        learner_args = BaseArgs.from_checkpoint(checkpoint["fastdsac_args"], model=checkpoint)
+        policy = drive_torch.build_fastdsac_actor(env, policy_kwargs, learner_args, device)
+        weights = checkpoint["actor"]
+    else:
+        policy = getattr(drive_torch, cfg.get("policy_name", "Drive"))(env, **policy_kwargs)
+        weights = checkpoint
+    return load_policy_weights(policy, weights).to(device).eval()
 
 
 # eval_mode's semantics, which the co-sim cannot enter: its scenario batching needs a full agent pool

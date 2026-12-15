@@ -47,8 +47,11 @@ export PY=${PY:-/path/to/envs/carl/bin/python}   # cp310: CARLA 0.9.15 ships no 
 export CARLA_ROOT=${CARLA_ROOT:-/path/to/CARLA_0.9.15}
 export CARL_WORK_DIR=${CARL_WORK_DIR:-/path/to/CaRL/CARLA}
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
-# the agent finds config.yaml next to final_model.pt (or one level above a models/*.pt)
-export CKPT=$RUN_DIR/final_model.pt
+if [ -z "${CKPT:-}" ]; then
+    CKPT=$RUN_DIR/final_model.pt
+    [ -f "$CKPT" ] || CKPT=$RUN_DIR/fastdsac_model.pt
+fi
+export CKPT
 SCENARIOS=${SCENARIOS:-1}
 if [ "$SCENARIOS" = "1" ]; then
     ROUTES=${ROUTES:-$CARL_WORK_DIR/custom_leaderboard/leaderboard/data/longest6.xml}

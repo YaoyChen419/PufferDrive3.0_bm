@@ -9,11 +9,12 @@
 #SBATCH --output experiments/logs/eval_nuplan_%j.out
 #SBATCH --error experiments/logs/eval_nuplan_%j.err
 ##SBATCH --partition <partition>         # site-specific options: uncomment and set, or pass them to sbatch
-# nuPlan Val14 closed-loop eval of a run's final_model.pt on one node (opengigaflow/ocean/cosim/nuplan/run_nuplan_planner.sh);
+# nuPlan Val14 closed-loop eval of a run's checkpoint on one node (opengigaflow/ocean/cosim/nuplan/run_nuplan_planner.sh);
 # results go to $RUN_DIR/eval/nuplan_val14[_nonreactive]_<date>_<job>. Submit from the checkout root, once experiments/logs exists:
 #   RUN_DIR=experiments/<run> sbatch scripts/slurm/eval_nuplan.sh
 # Settings, from the environment or edited here:
-#   RUN_DIR             the training run (holds final_model.pt and config.yaml)
+#   RUN_DIR             the training run (holds final_model.pt or fastdsac_model.pt and config.yaml)
+#   CKPT                explicit checkpoint path; otherwise prefer final_model.pt, then fastdsac_model.pt
 #   PY                  python of the nuPlan environment (CaRL's carl_nuplan conda env)
 #   NUPLAN_DEVKIT_ROOT, CARL_DEVKIT_ROOT  the nuplan-devkit checkout and CaRL's nuPlan folder (holds carl_nuplan)
 #   NUPLAN_DATA_ROOT, NUPLAN_MAPS_ROOT, NUPLAN_EXP_ROOT  as nuplan-devkit reads them
@@ -46,8 +47,11 @@ EVAL_TAG=${EVAL_TAG:-}
 source scripts/slurm/job_env.sh || exit 1
 
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
-# the planner finds config.yaml next to final_model.pt (or one level above a models/*.pt)
-export CKPT=$RUN_DIR/final_model.pt
+if [ -z "${CKPT:-}" ]; then
+    CKPT=$RUN_DIR/final_model.pt
+    [ -f "$CKPT" ] || CKPT=$RUN_DIR/fastdsac_model.pt
+fi
+export CKPT
 for path in "$CKPT" "$PY" "$NUPLAN_DEVKIT_ROOT" "$CARL_DEVKIT_ROOT" "$NUPLAN_DATA_ROOT" "$NUPLAN_MAPS_ROOT" "$CITY_BIN_DIR"; do
     [ -e "$path" ] || { echo "missing $path (the settings are listed at the top of scripts/slurm/eval_nuplan.sh)"; exit 1; }
 done

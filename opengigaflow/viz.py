@@ -921,7 +921,8 @@ self.onmessage = async event => {
             } else {
                 labels = H.action_type === "continuous" ? ["jerk_long","jerk_lat"] : Array.from({length:actionDims}, (_,i)=>`p${i}`);
                 labels.forEach(l => html += `<div class="item"><span class="name">${l}</span><span class="num pol-act">-</span></div>`);
-                if (C.policy_mean) { labels.forEach(l => html += `<div class="item"><span class="name">mean ${l}</span><span class="num pol-mean">-</span></div><div class="item"><span class="name">std ${l}</span><span class="num pol-std">-</span></div>`); html += '<div class="item"><span class="name">log prob</span><span class="num" data-pol="lp">-</span></div>'; }
+                if (C.policy_mean) { labels.forEach(l => html += `<div class="item"><span class="name">mean ${l}</span><span class="num pol-mean">-</span></div><div class="item"><span class="name">std ${l}</span><span class="num pol-std">-</span></div>`); }
+                if (C.policy_log_prob) html += '<div class="item"><span class="name">log prob</span><span class="num" data-pol="lp">-</span></div>';
             }
             pol.innerHTML = html;
             refs = {
@@ -969,7 +970,8 @@ self.onmessage = async event => {
                 if (H.action_type === "continuous") scaled = i===0 ? (clip < 0 ? clip*15 : clip*4) : clip*4;
                 refs.acts[i].textContent = scaled.toFixed(2) + ' / ' + raw.toFixed(2);
             }
-            if (C.policy_mean) { for (let i=0;i<refs.means.length;i++){ refs.means[i].textContent = C.policy_mean[ab+i].toFixed(3); refs.stds[i].textContent = C.policy_std[ab+i].toFixed(3); } refs.polLp.textContent = C.policy_log_prob[s].toFixed(3); }
+            if (C.policy_mean) { for (let i=0;i<refs.means.length;i++){ refs.means[i].textContent = C.policy_mean[ab+i].toFixed(3); refs.stds[i].textContent = C.policy_std[ab+i].toFixed(3); } }
+            if (C.policy_log_prob) refs.polLp.textContent = C.policy_log_prob[s].toFixed(3);
         }
         function formatCoef(value) {
             if (value === 0) return "0";

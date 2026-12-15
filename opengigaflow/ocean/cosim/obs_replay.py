@@ -41,15 +41,20 @@ class ObsReplayCapture:
         return len(self.frames["obs"])
 
     def policy_outputs(self, obs_tensor, logits, value, entropy):
-        """-> aux dict for capture(): value, entropy, action probabilities and encoder pool winners."""
+        """-> aux dict for capture(): optional value, entropy, action distribution and encoder pool winners."""
         import torch
 
-        probs = torch.softmax(logits if isinstance(logits, torch.Tensor) else logits[0], dim=-1)
         aux = {
-            "value": value.detach().cpu().numpy().reshape(-1).astype(np.float32),
             "entropy": entropy.detach().cpu().numpy().reshape(-1).astype(np.float32),
-            "policy_probs": probs.detach().cpu().numpy().astype(np.float32),
         }
+        if value is not None:
+            aux["value"] = value.detach().cpu().numpy().reshape(-1).astype(np.float32)
+        if isinstance(logits, torch.distributions.Normal):
+            aux["policy_mean"] = logits.loc.detach().cpu().numpy().astype(np.float32)
+            aux["policy_std"] = logits.scale.detach().cpu().numpy().astype(np.float32)
+        else:
+            probs = torch.softmax(logits if isinstance(logits, torch.Tensor) else logits[0], dim=-1)
+            aux["policy_probs"] = probs.detach().cpu().numpy().astype(np.float32)
         with torch.no_grad():
             pool = self.policy.pool_slot_counts(obs_tensor)
         aux["pool"] = {name: counts.cpu().numpy().astype(np.int16) for name, counts in pool.items()}
@@ -73,17 +78,17 @@ class ObsReplayCapture:
             else np.asarray(action_index, np.int32).reshape(obs.shape[0])
         )
         frames["action_index"].append(index)
-        frames["value"].append(aux.get("value", np.zeros(obs.shape[0], np.float32)))
         frames["entropy"].append(aux.get("entropy", np.zeros(obs.shape[0], np.float32)))
-        if "policy_probs" in aux:
-            frames["policy_probs"].append(aux["policy_probs"])
+        for name in ("value", "policy_probs", "policy_mean", "policy_std"):
+            if name in aux:
+                frames.setdefault(name, []).append(aux[name])
         for pool_name, counts in aux.get("pool", {}).items():
             frames.setdefault(pool_name, []).append(counts)
 
     def _env_cfg(self):
         env = self.env
         return {
-            "action_type": "discrete",
+            "action_type": "continuous" if getattr(self.policy, "is_continuous", False) else "discrete",
             "num_goals": int(env.num_goals),
             "goal_radius": float(env.goal_radius),
             "reward_conditioning": bool(env.num_reward_coefs),

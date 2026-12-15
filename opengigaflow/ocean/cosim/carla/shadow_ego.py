@@ -35,6 +35,7 @@ from opengigaflow.ocean.cosim.arch import (
     SCENARIO_LENGTH_MARGIN_STEPS,
     checkpoint_config_path,
     load_checkpoint_config,
+    load_cosim_policy,
     shadow_env_kwargs,
 )
 from opengigaflow.ocean.cosim.carla.controller import PedalMap, pedal_gains_for
@@ -240,14 +241,8 @@ class ShadowEgo:
 
         import torch
 
-        import opengigaflow.ocean.torch as drive_torch
-        from opengigaflow.pytorch import load_policy_weights
-
         checkpoint = torch.load(self.checkpoint, map_location=self.device, weights_only=False)
-        policy_cls = getattr(drive_torch, self.cfg.get("policy_name", "Drive"))
-        policy = policy_cls(self.env, **self.cfg["policy"]).to(self.device)
-        self.policy = load_policy_weights(policy, checkpoint)
-        self.policy.eval()
+        self.policy = load_cosim_policy(self.env, self.cfg, checkpoint, self.device)
         print(
             f"[opengigaflow_agent] loaded policy from {self.checkpoint} "
             f"(obs partner slots {self.env.obs_slots_partners_n})"
