@@ -487,10 +487,18 @@ class BaseArgs:
     replay_prescreen_threshold_scale: float = 0.05
     replay_prescreen_min_utd_scale: float = 0.25
 
+    @property
+    def warmup_rounds(self):
+        # Keep the collection offset used by existing full checkpoints.
+        return self.learning_starts if self.weights_warm_start else self.learning_starts + 1
+
     def current_target_entropy(self, initial, agent_steps):
         if self.target_entropy_end is None:
             return initial
-        anneal_steps = self.target_entropy_anneal_steps or self.total_rounds * self.num_envs
+        # A weight-started stage starts entropy annealing after replay warmup.
+        warmup_steps = self.warmup_rounds * self.num_envs if self.weights_warm_start else 0
+        agent_steps = max(0, agent_steps - warmup_steps)
+        anneal_steps = self.target_entropy_anneal_steps or (self.total_rounds * self.num_envs - warmup_steps)
         progress = min(agent_steps / max(anneal_steps, 1), 1.0)
         start = self.target_entropy_anneal_start_frac
         if start == 1.0:
@@ -550,6 +558,7 @@ class BaseArgs:
     eval_interval: int = 1000
     render_interval: int = 5000
     save_interval: int = 20000
+    weights_warm_start: bool = False
 
     @classmethod
     def from_checkpoint(cls, settings, *, model=None):
@@ -1797,7 +1806,7 @@ def build_fastdsac(
     actor_clip = args.max_grad_norm if args.actor_max_grad_norm is None else args.actor_max_grad_norm
     critic_clip = args.max_grad_norm if args.critic_max_grad_norm is None else args.critic_max_grad_norm
     alpha_clip = args.max_grad_norm if args.alpha_max_grad_norm is None else args.alpha_max_grad_norm
-    scheduler_rounds = max(1, args.total_rounds - args.learning_starts - 1)
+    scheduler_rounds = max(1, args.total_rounds - args.warmup_rounds)
     q_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         q_optimizer,
         T_max=scheduler_rounds,

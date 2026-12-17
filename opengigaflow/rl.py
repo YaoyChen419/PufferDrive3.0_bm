@@ -413,7 +413,7 @@ class PPOTrainer(TrainingDashboard):
         self.update_seconds = 0.0
         self.trained_transition_count = 0
 
-        epochs = config["total_timesteps"] // config["batch_size"]
+        epochs = max(1, (config["total_timesteps"] + config["batch_size"] - 1) // config["batch_size"])
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
         self.amp_context = contextlib.nullcontext()
@@ -443,11 +443,14 @@ class PPOTrainer(TrainingDashboard):
         self.model_size = sum(p.numel() for p in policy.parameters() if p.requires_grad)
         self.print_dashboard(clear=True)
 
-    def load_training_state(self, path):
-        device = torch_device(self.config["device"])
-        state = torch.load(path, map_location=device, weights_only=False)
+    def load_training_state(self, path, state=None):
+        if state is None:
+            state = torch.load(path, map_location="cpu", weights_only=False)
         if state.get("state_version") != TRAINER_STATE_VERSION:
             raise ValueError(f"{path} is not a state_version {TRAINER_STATE_VERSION} trainer state")
+        for key in ("total_timesteps", "batch_size", "anneal_lr"):
+            if key in state and state[key] != self.config[key]:
+                raise opengigaflow.APIUsageError(f"PPO resume requires the saved train.{key}={state[key]}")
         self.uncompiled_policy.load_state_dict(clean_policy_state_dict(state["policy_state_dict"]))
         self.optimizer.load_state_dict(state["optimizer_state_dict"])
         self.scheduler.load_state_dict(state["scheduler_state_dict"])
@@ -456,8 +459,11 @@ class PPOTrainer(TrainingDashboard):
         self.last_log_step = self.global_step
         self.best_score = state["best_score"]
         self.ema_max = state["ema_max"]
-        restore_rng_state(state["rng_state"])
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        rank_rng_states = state.get("rank_rng_states", ())
+        restore_rng_state(rank_rng_states[rank] if rank < len(rank_rng_states) else state["rng_state"])
         print(f"Resumed training from {path}: epoch={self.epoch}, global_step={self.global_step}")
+        return rank == 0 or rank < len(rank_rng_states)
 
     def evaluate(self):
         rollout_start_time = time.perf_counter()
@@ -862,17 +868,25 @@ class PPOTrainer(TrainingDashboard):
     def close(self):
         self.vecenv.close()
         self.utilization.stop()
-        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
-            return
         model_path = self.save_checkpoint()
+        if model_path is None:
+            return
         # fixed name: a chained eval job finds the final model without knowing the last epoch
         path = os.path.join(self.config["data_dir"], self.config["final_model_name"])
-        shutil.copy(model_path, path)
+        shutil.copyfile(model_path, path + ".tmp")
+        os.replace(path + ".tmp", path)
         return path
 
     def save_checkpoint(self):
-        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
-            return
+        distributed = torch.distributed.is_initialized()
+        rng_state = capture_rng_state(local_cuda=distributed)
+        rank_rng_states = []
+        if distributed:
+            rank = torch.distributed.get_rank()
+            rank_rng_states = [None] * torch.distributed.get_world_size() if rank == 0 else None
+            torch.distributed.gather_object(rng_state, rank_rng_states, dst=0)
+            if rank != 0:
+                return
 
         run_id = self.logger.run_id
         path = self.config["data_dir"]
@@ -880,11 +894,9 @@ class PPOTrainer(TrainingDashboard):
         os.makedirs(models_dir, exist_ok=True)
         model_name = f"model_{self.config['env']}_{self.epoch:06d}.pt"
         model_path = os.path.join(models_dir, model_name)
-        if not os.path.exists(model_path):
-            torch.save(self.uncompiled_policy.state_dict(), model_path)
-        for old_model_path in glob.glob(os.path.join(models_dir, "model_*.pt")):
-            if old_model_path != model_path:
-                os.remove(old_model_path)
+        policy_state = self.uncompiled_policy.state_dict()
+        torch.save(policy_state, model_path + ".tmp")
+        os.replace(model_path + ".tmp", model_path)
 
         current_score = self.last_stats.get("score", -float("inf"))
         new_best = current_score > self.best_score
@@ -893,9 +905,12 @@ class PPOTrainer(TrainingDashboard):
 
         state = {
             "state_version": TRAINER_STATE_VERSION,
-            "policy_state_dict": self.uncompiled_policy.state_dict(),
+            "policy_state_dict": policy_state,
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scheduler_state_dict": self.scheduler.state_dict(),
+            "total_timesteps": self.config["total_timesteps"],
+            "batch_size": self.config["batch_size"],
+            "anneal_lr": self.config["anneal_lr"],
             "global_step": self.global_step,
             "agent_step": self.global_step,
             "epoch": self.epoch,
@@ -905,11 +920,15 @@ class PPOTrainer(TrainingDashboard):
             "env": self.config["env"],
             "best_score": self.best_score,
             "ema_max": self.ema_max,
-            "rng_state": capture_rng_state(),
+            "rng_state": rng_state,
+            "rank_rng_states": rank_rng_states,
         }
         state_path = os.path.join(path, "trainer_state.pt")
         torch.save(state, state_path + ".tmp")
-        os.rename(state_path + ".tmp", state_path)
+        os.replace(state_path + ".tmp", state_path)
+        for old_model_path in glob.glob(os.path.join(models_dir, "model_*.pt")):
+            if old_model_path != model_path:
+                os.remove(old_model_path)
 
         if new_best:
             best_state_file = os.path.join(path, f"best_models/best_trainer_state_{self.epoch:06d}.pt")
@@ -984,13 +1003,15 @@ def shutdown_distributed():
     torch.distributed.destroy_process_group()
 
 
-def capture_rng_state():
+def capture_rng_state(*, local_cuda=False):
     state = {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
         "torch": torch.get_rng_state(),
     }
-    if torch.cuda.is_available():
+    if local_cuda and torch.cuda.is_available():
+        state["cuda_current"] = torch.cuda.get_rng_state()
+    elif torch.cuda.is_available():
         state["cuda"] = torch.cuda.get_rng_state_all()
     return state
 
@@ -999,7 +1020,9 @@ def restore_rng_state(rng_state):
     random.setstate(rng_state["python"])
     np.random.set_state(rng_state["numpy"])
     torch.set_rng_state(rng_state["torch"].cpu())
-    if torch.cuda.is_available() and "cuda" in rng_state:
+    if torch.cuda.is_available() and "cuda_current" in rng_state:
+        torch.cuda.set_rng_state(rng_state["cuda_current"].cpu())
+    elif torch.cuda.is_available() and "cuda" in rng_state:
         # a state saved on a node with more GPUs restores the generators of the devices that exist here
         device_states = rng_state["cuda"][: torch.cuda.device_count()]
         torch.cuda.set_rng_state_all([state.cpu() for state in device_states])
@@ -1582,6 +1605,10 @@ class FastDSACMonitor(TrainingDashboard):
 FASTDSAC_OPTIMIZERS = ("actor_optimizer", "q_optimizer", "alpha_optimizer")
 FASTDSAC_SCHEDULERS = ("actor_scheduler", "q_scheduler", "alpha_scheduler")
 FASTDSAC_BEST_MODEL_PATH = os.path.join("best_models", "best_fastdsac_model.pt")
+FASTDSAC_WEIGHT_ARCHITECTURE = (
+    "actor_hidden_dim", "critic_hidden_dim", "critic_backbone", "critic_obs_embed_dim",
+    "critic_action_embed_dim", "compact_heads", "critic_head_layer_norm", "action_distribution",
+)
 
 
 def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, monitor):
@@ -1600,14 +1627,16 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
         "stats": {**stats, "losses": {name: float(value) for name, value in stats["losses"].items()}},
     }
     current_score = monitor.last_stats.get("score", -float("inf"))
+    best_path = os.path.join(run_dir, FASTDSAC_BEST_MODEL_PATH)
     new_best = current_score > monitor.best_score
+    best_score = current_score if new_best else monitor.best_score
     model_path = os.path.join(models_dir, "fastdsac_model.pt")
     torch.save(model, model_path + ".tmp")
     save_trainer_state = args["fastdsac"]["checkpoint_format"] == "full"
     if save_trainer_state:
         state_path = os.path.join(run_dir, "trainer_state.pt")
         state = {
-            "best_score": current_score if new_best else monitor.best_score,
+            "best_score": best_score,
             "fastdsac_state_version": FASTDSAC_TRAINER_STATE_VERSION,
             "collection_round": collection_round,
             "model": model,
@@ -1615,21 +1644,30 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
             "schedulers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_SCHEDULERS},
             "scaler": learner.scaler.state_dict(),
             "meanstd": {name: learner.meanstd.get(name) for name in ("mean_std1", "mean_std2")},
+            "target_entropy": learner.target_entropy_tensor,
             "replay": replay.checkpoint_state(),
             "rng_state": capture_rng_state(),
         }
         torch.save(state, state_path + ".tmp")
-    if new_best:
-        best_path = os.path.join(run_dir, FASTDSAC_BEST_MODEL_PATH)
+    if new_best or not os.path.isfile(best_path):
         os.makedirs(os.path.dirname(best_path), exist_ok=True)
         torch.save({**model, "best_score": current_score}, best_path + ".tmp")
         os.replace(best_path + ".tmp", best_path)
-        monitor.best_score = current_score
-        print(f"New best FastDSAC model saved at round {collection_round} with score {current_score:.4f}")
+        monitor.best_score = best_score
+        if new_best:
+            print(f"New best FastDSAC model saved at round {collection_round} with score {current_score:.4f}")
     if save_trainer_state:
         os.replace(state_path + ".tmp", state_path)
     os.replace(model_path + ".tmp", model_path)
     return model_path
+
+
+def load_fastdsac_weights(learner, model):
+    opengigaflow.pytorch.load_policy_weights(learner.actor, model["actor"])
+    opengigaflow.pytorch.load_policy_weights(learner.qnet, model["critic"])
+    opengigaflow.pytorch.load_policy_weights(learner.qnet_target, model["target_critic"])
+    with torch.no_grad():
+        learner.log_alpha.copy_(model["log_alpha"])
 
 
 def restore_fastdsac_checkpoint(state, learner, replay, args):
@@ -1656,11 +1694,7 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
     if per["enabled"] != saved_per["enabled"] or (per["enabled"] and per != saved_per):
         raise opengigaflow.APIUsageError("FastDSAC resume requires matching PER settings")
 
-    opengigaflow.pytorch.load_policy_weights(learner.actor, model["actor"])
-    opengigaflow.pytorch.load_policy_weights(learner.qnet, model["critic"])
-    opengigaflow.pytorch.load_policy_weights(learner.qnet_target, model["target_critic"])
-    with torch.no_grad():
-        learner.log_alpha.copy_(model["log_alpha"])
+    load_fastdsac_weights(learner, model)
 
     legacy_parameters = {
         "actor_optimizer": learner.actor.parameters, "q_optimizer": learner.qnet.parameters,
@@ -1696,9 +1730,12 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
     replay.restore_checkpoint_state(state["replay"])
     restore_rng_state(state["rng_state"])
     stats = model["stats"]
-    learner.target_entropy_tensor.fill_(learner.args.current_target_entropy(
-        learner.target_entropy, stats["agent_steps"]
-    ))
+    if "target_entropy" in state:
+        learner.target_entropy_tensor.copy_(state["target_entropy"])
+    elif stats["updates"]:
+        learner.target_entropy_tensor.fill_(learner.args.current_target_entropy(
+            learner.target_entropy, stats["agent_steps"]
+        ))
     stats.setdefault("update_credit", 0.0)
     stats.setdefault("actor_updates", stats["updates"] // 2)
     stats.setdefault("alpha_updates", stats["actor_updates"])
@@ -1782,7 +1819,7 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
             stats["agent_steps"] += num_agents
             stats["utd_new_transitions"] = new_transitions
             stats["utd_critic_updates"] = 0
-            if global_step > args.learning_starts and stats["valid_transitions"]:
+            if round_index > args.warmup_rounds and stats["valid_transitions"]:
                 effective_transitions = new_transitions
                 if args.replay_prescreen_adaptive_utd:
                     candidate_ids, candidate_positions = replay.prescreen_candidates(args.batch_size)
@@ -1889,7 +1926,7 @@ def summarize_fastdsac_budget(learner_args, num_agents):
         "expected_updates_per_round": expected_updates_per_round,
         "effective_replay_ratio": effective_replay_ratio,
         "total_replay_capacity": num_agents * learner_args.buffer_size,
-        "warmup_agent_steps": (learner_args.learning_starts + 1) * num_agents,
+        "warmup_agent_steps": learner_args.warmup_rounds * num_agents,
     }
 
 
@@ -1967,15 +2004,15 @@ def train_fastdsac(args, logger=None):
     validate_opengigaflow_resources(args, "FastDSAC training")
     if int(os.environ.get("WORLD_SIZE", 1)) != 1:
         raise opengigaflow.APIUsageError("FastDSAC training currently supports one process")
-    if args["load_model_path"]:
-        raise opengigaflow.APIUsageError("Use train.resume_state_path to resume FastDSAC training")
-
     train_config = args["train"]
     fastdsac_config = args["fastdsac"]
     defaults = BaseArgs()
     run_dir = train_config["data_dir"]
     resume_path = train_config["resume_state_path"]
-    if not resume_path:
+    weights_path = args["load_model_path"]
+    if resume_path and weights_path:
+        raise opengigaflow.APIUsageError("Choose either load_model_path or train.resume_state_path")
+    if not resume_path and not weights_path:
         local_state = os.path.join(run_dir, "trainer_state.pt")
         if os.path.isfile(local_state):
             resume_path = local_state
@@ -1990,6 +2027,14 @@ def train_fastdsac(args, logger=None):
             )
         if state_version not in (2, FASTDSAC_TRAINER_STATE_VERSION):
             raise opengigaflow.APIUsageError(f"Not a supported FastDSAC trainer state: {resume_path}")
+
+    weights = None
+    if weights_path:
+        weights = torch.load(weights_path, map_location="cpu", weights_only=True, mmap=True)
+        if not isinstance(weights, dict) or not {
+            "actor", "critic", "target_critic", "log_alpha", "fastdsac_args", "config",
+        }.issubset(weights):
+            raise opengigaflow.APIUsageError(f"Not a FastDSAC weights checkpoint: {weights_path}")
 
     width_fields = ("actor_hidden_dim", "critic_hidden_dim")
     embed_fields = ("critic_obs_embed_dim", "critic_action_embed_dim")
@@ -2061,12 +2106,17 @@ def train_fastdsac(args, logger=None):
             if saved_args is None:
                 target_agent_steps = train_config["total_timesteps"]
             elif "total_rounds" in state["model"]["fastdsac_args"]:
-                target_agent_steps = state["model"]["config"]["fastdsac"]["total_timesteps"]
+                target_agent_steps = (
+                    state["model"]["config"]["fastdsac"]["total_timesteps"]
+                    or state["model"]["config"]["train"]["total_timesteps"]
+                )
             else:
                 target_agent_steps = saved_args.total_rounds * saved_args.num_envs
         total_rounds = (target_agent_steps + vecenv.num_agents - 1) // vecenv.num_agents
         fastdsac_config["total_timesteps"] = target_agent_steps
         learner_settings = resolve_fastdsac_settings(fastdsac_config, defaults) if saved_args is None else {}
+        if weights is not None:
+            learner_settings["weights_warm_start"] = True
         learner_args = replace(
             defaults if saved_args is None else saved_args,
             **learner_settings,
@@ -2081,6 +2131,21 @@ def train_fastdsac(args, logger=None):
             use_grad_norm_clipping=True,
             max_grad_norm=train_config["max_grad_norm"],
         )
+        if weights is not None:
+            checkpoint_args = BaseArgs.from_checkpoint(weights["fastdsac_args"], model=weights)
+            for key in FASTDSAC_WEIGHT_ARCHITECTURE:
+                current = getattr(learner_args, key)
+                saved = getattr(checkpoint_args, key)
+                if current != saved:
+                    raise opengigaflow.APIUsageError(
+                        f"FastDSAC weights require fastdsac.{key}={saved!r}, got {current!r}"
+                    )
+            saved_norm = weights["config"]["policy"]["backbone_layer_norm"]
+            if args["policy"]["backbone_layer_norm"] != saved_norm:
+                raise opengigaflow.APIUsageError(
+                    f"FastDSAC weights require fastdsac.backbone_layer_norm={saved_norm!r}, "
+                    f"got {args['policy']['backbone_layer_norm']!r}"
+                )
         num_steps, gamma = learner_args.num_steps, learner_args.gamma
         fastdsac_config["batch_size"] = learner_args.batch_size
 
@@ -2118,6 +2183,20 @@ def train_fastdsac(args, logger=None):
             )
 
         learner = drive_torch.build_fastdsac_drive(vecenv.driver_env, args["policy"], learner_args, device)
+        if weights is not None:
+            try:
+                load_fastdsac_weights(learner, weights)
+            except RuntimeError as exc:
+                raise opengigaflow.APIUsageError(f"Incompatible FastDSAC weights {weights_path}: {exc}") from exc
+            del weights
+            print(
+                f"Loaded FastDSAC weights from {weights_path}: warmup_rounds={learner_args.warmup_rounds}, "
+                f"actor_lr={learner.actor_optimizer.param_groups[0]['lr'].item():.8g}, "
+                f"critic_lr={learner.q_optimizer.param_groups[0]['lr'].item():.8g}, "
+                f"alpha_lr={learner.alpha_optimizer.param_groups[0]['lr'].item():.8g}, "
+                f"target_agent_steps={target_agent_steps:,}. "
+                "Learning-rate and target-entropy annealing start after replay warmup."
+            )
         replay_args = (vecenv.num_agents, learner_args.buffer_size, n_obs, n_act, device)
         replay_options = dict(
             observation_dtype=observation_dtype, n_steps=num_steps, gamma=learner_args.gamma,
@@ -2132,22 +2211,26 @@ def train_fastdsac(args, logger=None):
             replay = FastDSACReplay(*replay_args, **replay_options)
         start_round = 0
         best_score = -float("inf")
+        best_path = os.path.join(os.path.abspath(run_dir), FASTDSAC_BEST_MODEL_PATH)
+        if os.path.isfile(best_path):
+            best_score = torch.load(best_path, map_location="cpu", weights_only=True, mmap=True)["best_score"]
         stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={},
                      update_credit=0.0, actor_updates=0, alpha_updates=0, target_updates=0)
         if state is not None:
             start_round, stats = restore_fastdsac_checkpoint(state, learner, replay, args)
-            best_score = state.get("best_score", best_score)
+            state_best_score = state.get("best_score", -float("inf"))
             del state
             saved_best = os.path.join(os.path.dirname(os.path.abspath(resume_path)), FASTDSAC_BEST_MODEL_PATH)
-            if os.path.isfile(saved_best):
+            if saved_best != best_path and os.path.isfile(saved_best):
                 best_model = torch.load(saved_best, map_location="cpu", weights_only=True, mmap=True)
-                best_score = max(best_score, best_model["best_score"])
+                saved_best_score = best_model["best_score"]
                 del best_model
-                best_path = os.path.join(os.path.abspath(run_dir), FASTDSAC_BEST_MODEL_PATH)
-                if saved_best != best_path:
+                if not os.path.isfile(best_path) or saved_best_score > best_score:
                     os.makedirs(os.path.dirname(best_path), exist_ok=True)
                     shutil.copyfile(saved_best, best_path + ".tmp")
                     os.replace(best_path + ".tmp", best_path)
+                best_score = max(best_score, saved_best_score)
+            best_score = max(best_score, state_best_score)
             print(f"Resumed FastDSAC from {resume_path}: round={start_round}, agent_steps={stats['agent_steps']}")
 
         stop_round = learner_args.total_rounds
@@ -2227,10 +2310,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
     if args.get("fastdsac", {}).get("enabled", False):
         return train_fastdsac(args, logger=logger)
+    if args["load_model_path"] and args["train"]["resume_state_path"]:
+        raise opengigaflow.APIUsageError("Choose either load_model_path or train.resume_state_path")
 
     # fine-tuning keeps the checkpoint's network and observation layout; rewards, maps and sim mode are this run's
+    checkpoint_run_dir = None
     if args["load_model_path"]:
-        config_yaml_path = os.path.join(drive_benchmark.resolve_run_dir(args["load_model_path"]), "config.yaml")
+        checkpoint_dir = os.path.dirname(os.path.abspath(args["load_model_path"]))
+        checkpoint_run_dir = checkpoint_dir if os.path.isfile(os.path.join(checkpoint_dir, "trainer_state.pt")) else (
+            drive_benchmark.resolve_run_dir(args["load_model_path"])
+        )
+        config_yaml_path = os.path.join(checkpoint_run_dir, "config.yaml")
         if os.path.exists(config_yaml_path):
             print(f"Found config.yaml at {config_yaml_path}. Merging with defaults...")
             yaml_config = drive_arch.load_checkpoint_config(config_yaml_path)
@@ -2305,32 +2395,26 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             print(f"Run '{args['run_name']}' already exists in {args['train']['data_dir']}; resuming it.")
             resume_state_path = run_state_path
 
-    if resume_state_path:
-        trainer.load_training_state(resume_state_path)
-        # the checkpoint holds rank 0's RNG streams: re-decorrelate the other ranks' action sampling
-        if global_rank != 0:
-            torch.manual_seed(int(np.random.SeedSequence([torch_seed, trainer.epoch]).generate_state(1)[0]))
-
-    if args["load_model_path"]:
-        trainer_state_path = os.path.join(drive_benchmark.resolve_run_dir(args["load_model_path"]), "trainer_state.pt")
+    paired_state = None
+    if checkpoint_run_dir is not None:
+        trainer_state_path = os.path.join(checkpoint_run_dir, "trainer_state.pt")
         if os.path.exists(trainer_state_path):
-            print(f"Resuming optimizer/step state from {trainer_state_path}")
-            # weights_only=False: the state carries the numpy RNG state, not just tensors
-            tstate = torch.load(trainer_state_path, map_location=train_config["device"], weights_only=False)
-            trainer.optimizer.load_state_dict(tstate["optimizer_state_dict"])
-            # The saved groups carry the old run's annealed lr; train.learning_rate is this run's base.
-            for param_group in trainer.optimizer.param_groups:
-                param_group["lr"] = train_config["learning_rate"]
-                param_group["initial_lr"] = train_config["learning_rate"]
-            trainer.global_step = tstate["global_step"]
-            trainer.last_log_step = trainer.global_step
-            trainer.epoch = tstate["update"]
-            trainer.ema_max = tstate["ema_max"]
-            # fast-forward the cosine schedule to the resumed epoch
-            for _ in range(trainer.epoch):
-                trainer.scheduler.step()
-        else:
-            print(f"No trainer_state.pt next to {args['load_model_path']}; starting optimizer fresh.")
+            candidate = torch.load(trainer_state_path, map_location="cpu", weights_only=False, mmap=True)
+            if candidate.get("state_version") == TRAINER_STATE_VERSION:
+                saved_weights = clean_policy_state_dict(candidate["policy_state_dict"])
+                loaded_weights = trainer.uncompiled_policy.state_dict()
+                if saved_weights.keys() == loaded_weights.keys() and all(
+                    torch.equal(saved_weights[key], tensor.cpu()) for key, tensor in loaded_weights.items()
+                ):
+                    paired_state = candidate
+                    resume_state_path = trainer_state_path
+            del candidate
+        if paired_state is None:
+            print(f"Starting PPO from weights {args['load_model_path']} with a fresh optimizer and schedule.")
+
+    if resume_state_path and not trainer.load_training_state(resume_state_path, paired_state):
+        # Older checkpoints contain rank 0's RNG streams only.
+        torch.manual_seed(int(np.random.SeedSequence([torch_seed, trainer.epoch]).generate_state(1)[0]))
 
     path = args["train"]["data_dir"]
     if is_rank0:
