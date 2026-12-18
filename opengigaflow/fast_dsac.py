@@ -559,6 +559,7 @@ class BaseArgs:
     render_interval: int = 5000
     save_interval: int = 20000
     weights_warm_start: bool = False
+    snapshot_interval_steps: int | None = None
 
     @classmethod
     def from_checkpoint(cls, settings, *, model=None):

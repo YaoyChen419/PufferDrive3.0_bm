@@ -153,6 +153,7 @@ def test_fastdsac_weights_warm_start(tmp_path, monkeypatch, training_config):
     assert_exact(load_state(run_dir / "models" / "fastdsac_model.pt")["actor"], source["actor"])
     assert (run_dir / "config.yaml").is_file()
     assert not (run_dir / "trainer_state.pt").exists()
+    assert not (run_dir / "snapshots").exists()
     best = load_state(best_path)
     torch.save({**best, "best_score": 100.0}, best_path)
     best_bytes = best_path.read_bytes()
@@ -240,6 +241,8 @@ def test_fastdsac_full_segmented_training(tmp_path, monkeypatch, training_config
         old_state = load_state(path)
         del old_state["target_entropy"]
         del old_state["model"]["fastdsac_args"]["weights_warm_start"]
+        del old_state["model"]["fastdsac_args"]["snapshot_interval_steps"]
+        del old_state["model"]["config"]["fastdsac"]["snapshot_interval_steps"]
         torch.save(old_state, path)
         overrides["train.resume_state_path"] = str(path)
     run = rl.run_fastdsac
@@ -289,3 +292,92 @@ def test_fastdsac_full_resume_after_weight_warmup(tmp_path, training_config):
     resumed = load_state(stage_dir / "trainer_state.pt")
     assert resumed["collection_round"] == 3
     assert stats["updates"] == resumed["schedulers"]["q_scheduler"]["last_epoch"] == 1
+
+
+def test_fastdsac_snapshots_and_weights_warm_start(tmp_path, monkeypatch, training_config):
+    source_dir = tmp_path / "source"
+    options = {"fastdsac.snapshot_interval_steps": 3, "train.stop_after_epochs": 3}
+    args = fastdsac_config(training_config, source_dir, **options)
+    rl.train(rl.ENV_NAME, args)
+    snapshots = sorted((source_dir / "snapshots").iterdir())
+    assert [path.name for path in snapshots] == [
+        f"fastdsac_model_step_{step:013d}.pt" for step in (3, 6, 12)
+    ]
+    first, second, third = [torch.load(path, map_location="cpu", weights_only=True) for path in snapshots]
+    assert [model["stats"]["agent_steps"] for model in (first, second, third)] == [4, 8, 12]
+    latest = load_state(source_dir / "models" / "fastdsac_model.pt")
+    assert third.keys() == latest.keys() == {
+        "actor", "critic", "target_critic", "log_alpha", "config", "fastdsac_args", "stats",
+    }
+    for key in ("actor", "critic", "target_critic", "log_alpha"):
+        assert_exact(third[key], latest[key])
+    assert any(not torch.equal(tensor, third["actor"][key]) for key, tensor in first["actor"].items())
+
+    args["load_model_path"] = str(snapshots[-1])
+    eval_args, config_path = rl.drive_benchmark.load_checkpoint_architecture(args)
+    assert config_path == str(source_dir / "config.yaml")
+    vecenv = rl.load_env(eval_args)
+    try:
+        eval_actor = rl.load_policy(eval_args, vecenv)
+        cosim_config = rl.drive_arch.load_checkpoint_config(rl.drive_arch.checkpoint_config_path(snapshots[-1]))
+        cosim_actor = rl.drive_arch.load_cosim_policy(vecenv.driver_env, cosim_config, third, "cpu")
+        assert_exact(eval_actor.state_dict(), third["actor"])
+        assert_exact(cosim_actor.state_dict(), third["actor"])
+    finally:
+        vecenv.close()
+
+    original_files = {path: path.read_bytes() for path in snapshots}
+    run = rl.run_fastdsac
+
+    def observe(collector, replay, learner, monitor, config, start_round, stop_round, stats):
+        assert (start_round, stats["agent_steps"]) == (0, 0)
+        assert_exact(learner.actor.state_dict(), third["actor"])
+        return run(collector, replay, learner, monitor, config, start_round, stop_round, stats)
+
+    monkeypatch.setattr(rl, "run_fastdsac", observe)
+    warm_args = fastdsac_config(
+        training_config, source_dir, load_model_path=str(snapshots[-1]),
+        **(options | {"train.stop_after_epochs": 4}),
+    )
+    rl.train(rl.ENV_NAME, warm_args)
+    assert all(path.read_bytes() == original for path, original in original_files.items())
+    assert sorted((source_dir / "snapshots").iterdir()) == [
+        *snapshots, source_dir / "snapshots" / "fastdsac_model_step_0000000000015.pt",
+    ]
+
+
+def test_fastdsac_full_resume_preserves_snapshot_progress(tmp_path, monkeypatch, training_config):
+    run_dir = tmp_path / "full_snapshots"
+    options = {"fastdsac.checkpoint_format": "full", "fastdsac.snapshot_interval_steps": 7}
+    rl.train(rl.ENV_NAME, fastdsac_config(training_config, run_dir, **options))
+    state_path = run_dir / "trainer_state.pt"
+    assert load_state(state_path)["last_snapshot_bucket"] == 1
+    first = run_dir / "snapshots" / "fastdsac_model_step_0000000000007.pt"
+    original = first.read_bytes()
+    save_snapshot = rl.save_fastdsac_snapshot
+    resumed_milestones = []
+
+    def observe(args, learner, stats, milestone_steps):
+        resumed_milestones.append(milestone_steps)
+        return save_snapshot(args, learner, stats, milestone_steps)
+
+    monkeypatch.setattr(rl, "save_fastdsac_snapshot", observe)
+    rl.train(rl.ENV_NAME, fastdsac_config(
+        training_config, run_dir, **{"fastdsac.checkpoint_format": "full"},
+    ))
+    assert resumed_milestones == [14]
+    assert load_state(state_path)["last_snapshot_bucket"] == 2
+    assert first.read_bytes() == original
+
+
+def test_fastdsac_zero_disables_snapshots(tmp_path, training_config):
+    rl.train(rl.ENV_NAME, fastdsac_config(
+        training_config, tmp_path, **{"fastdsac.snapshot_interval_steps": 0},
+    ))
+    assert not (tmp_path / "snapshots").exists()
+
+
+@pytest.mark.parametrize("value", [-1, "true", "1.5", "'1000'", "[1000]"])
+def test_fastdsac_invalid_snapshot_interval(tmp_path, training_config, value):
+    with pytest.raises(APIUsageError, match=r"fastdsac\.snapshot_interval_steps"):
+        fastdsac_config(training_config, tmp_path, **{"fastdsac.snapshot_interval_steps": value})

@@ -1611,13 +1611,10 @@ FASTDSAC_WEIGHT_ARCHITECTURE = (
 )
 
 
-def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, monitor):
+def fastdsac_model_state(args, learner, stats):
     from dataclasses import asdict
 
-    run_dir = args["train"]["data_dir"]
-    models_dir = os.path.join(run_dir, "models")
-    os.makedirs(models_dir, exist_ok=True)
-    model = {
+    return {
         "actor": learner.actor.state_dict(),
         "critic": learner.qnet.state_dict(),
         "target_critic": learner.qnet_target.state_dict(),
@@ -1626,6 +1623,36 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
         "fastdsac_args": asdict(learner.args),
         "stats": {**stats, "losses": {name: float(value) for name, value in stats["losses"].items()}},
     }
+
+
+def save_fastdsac_snapshot(args, learner, stats, milestone_steps):
+    import fcntl
+
+    snapshots_dir = os.path.join(args["train"]["data_dir"], "snapshots")
+    os.makedirs(snapshots_dir, exist_ok=True)
+    path = os.path.join(snapshots_dir, f"fastdsac_model_step_{milestone_steps:013d}.pt")
+    directory_fd = os.open(snapshots_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Serialize the existence check and replace for writers sharing the run directory.
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        if os.path.lexists(path):
+            return
+        tmp_path = path + ".tmp"
+        try:
+            torch.save(fastdsac_model_state(args, learner, stats), tmp_path)
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+    finally:
+        os.close(directory_fd)
+
+
+def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, monitor):
+    run_dir = args["train"]["data_dir"]
+    models_dir = os.path.join(run_dir, "models")
+    os.makedirs(models_dir, exist_ok=True)
+    model = fastdsac_model_state(args, learner, stats)
     current_score = monitor.last_stats.get("score", -float("inf"))
     best_path = os.path.join(run_dir, FASTDSAC_BEST_MODEL_PATH)
     new_best = current_score > monitor.best_score
@@ -1648,6 +1675,8 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
             "replay": replay.checkpoint_state(),
             "rng_state": capture_rng_state(),
         }
+        if learner.args.snapshot_interval_steps:
+            state["last_snapshot_bucket"] = monitor.last_snapshot_bucket
         torch.save(state, state_path + ".tmp")
     if new_best or not os.path.isfile(best_path):
         os.makedirs(os.path.dirname(best_path), exist_ok=True)
@@ -1678,6 +1707,7 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
     model = state["model"]
     learner_args = asdict(learner.args)
     saved_args = asdict(BaseArgs.from_checkpoint(model["fastdsac_args"], model=model))
+    saved_args["snapshot_interval_steps"] = learner_args["snapshot_interval_steps"]
     if not learner_args["compile"] and not saved_args["compile"]:
         saved_args = {**saved_args, "compile_mode": learner_args["compile_mode"]}
     if saved_args != learner_args:
@@ -1768,6 +1798,10 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     collector.reset(config["train"]["seed"], step_base=step_base)
     profile = monitor.profile
     log_interval_seconds = config["fastdsac"].get("log_interval_seconds", FASTDSAC_LOG_INTERVAL_SECONDS)
+    snapshot_interval_steps = args.snapshot_interval_steps
+    next_snapshot_steps = (
+        (monitor.last_snapshot_bucket + 1) * snapshot_interval_steps if snapshot_interval_steps else None
+    )
     for round_index in range(start_round, stop_round + 1):
         if collector.device.type == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
@@ -1909,6 +1943,11 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                         action_metrics[f"fastdsac/accel_delta_rms_{axis}_mps2"] = accel_rms
                         action_metrics[f"fastdsac/observed_jerk_rms_{axis}_mps3"] = accel_rms / config["env"]["dt"]
             monitor.report(round_index, stats, should_log=should_log, action_metrics=action_metrics)
+            if next_snapshot_steps is not None and stats["agent_steps"] >= next_snapshot_steps:
+                current_bucket = stats["agent_steps"] // snapshot_interval_steps
+                save_fastdsac_snapshot(config, learner, stats, current_bucket * snapshot_interval_steps)
+                monitor.last_snapshot_bucket = current_bucket
+                next_snapshot_steps = (current_bucket + 1) * snapshot_interval_steps
             if round_index < stop_round and round_index % config["train"]["checkpoint_interval"] == 0:
                 save_fastdsac_checkpoint(config, learner, replay, round_index, stats, monitor)
 
@@ -2060,8 +2099,12 @@ def train_fastdsac(args, logger=None):
             fastdsac_config[key] = saved_value
             if key in width_fields:
                 width_source[key] = "checkpoint settings" if key in saved_settings else "checkpoint weights"
+        if fastdsac_config["snapshot_interval_steps"] is None and "fastdsac.snapshot_interval_steps" not in explicit:
+            fastdsac_config["snapshot_interval_steps"] = saved_args.snapshot_interval_steps
         for key, value in saved_config.items():
-            if key in ("checkpoint_format", "log_interval_seconds", "per", *network_fields) or key not in fastdsac_config:
+            if key in (
+                "checkpoint_format", "log_interval_seconds", "snapshot_interval_steps", "per", *network_fields,
+            ) or key not in fastdsac_config:
                 continue
             current = fastdsac_config[key]
             saved_value = value
@@ -2120,6 +2163,7 @@ def train_fastdsac(args, logger=None):
         learner_args = replace(
             defaults if saved_args is None else saved_args,
             **learner_settings,
+            snapshot_interval_steps=fastdsac_config["snapshot_interval_steps"],
             num_envs=vecenv.num_agents,
             total_rounds=total_rounds,
             seed=seed,
@@ -2216,8 +2260,13 @@ def train_fastdsac(args, logger=None):
             best_score = torch.load(best_path, map_location="cpu", weights_only=True, mmap=True)["best_score"]
         stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={},
                      update_credit=0.0, actor_updates=0, alpha_updates=0, target_updates=0)
+        last_snapshot_bucket = 0
         if state is not None:
             start_round, stats = restore_fastdsac_checkpoint(state, learner, replay, args)
+            if learner_args.snapshot_interval_steps:
+                last_snapshot_bucket = stats["agent_steps"] // learner_args.snapshot_interval_steps
+                if saved_args.snapshot_interval_steps == learner_args.snapshot_interval_steps:
+                    last_snapshot_bucket = state.get("last_snapshot_bucket", last_snapshot_bucket)
             state_best_score = state.get("best_score", -float("inf"))
             del state
             saved_best = os.path.join(os.path.dirname(os.path.abspath(resume_path)), FASTDSAC_BEST_MODEL_PATH)
@@ -2284,6 +2333,7 @@ def train_fastdsac(args, logger=None):
         monitor.epoch = start_round
         monitor.global_step = monitor.last_log_step = stats["agent_steps"]
         monitor.last_updates = stats["updates"]
+        monitor.last_snapshot_bucket = last_snapshot_bucket
         monitor.best_score = best_score
         monitor.print_dashboard(clear=True)
         run_fastdsac(collector, replay, learner, monitor, args, start_round, stop_round, stats)

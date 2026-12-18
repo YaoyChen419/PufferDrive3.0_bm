@@ -453,6 +453,7 @@ class FastDSACConfig:
     compact_heads: bool = False
     backbone_layer_norm: bool = True
     checkpoint_format: FastDSACCheckpointFormat = FastDSACCheckpointFormat.full
+    snapshot_interval_steps: int | None = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=None)
     log_interval_seconds: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=2.0)
     total_timesteps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
     batch_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
@@ -568,6 +569,12 @@ def normalize_opengigaflow_config(config, context="load"):
     """Validate config structure and types, then return a normalized plain dictionary."""
     if not isinstance(config, Mapping):
         _raise_config_error(context, "root", "must be a mapping")
+    fastdsac = config.get("fastdsac")
+    if isinstance(fastdsac, Mapping):
+        _validate_value_constraint(
+            fastdsac.get("snapshot_interval_steps"), NONNEGATIVE_INT_CONSTRAINT, context,
+            "fastdsac.snapshot_interval_steps",
+        )
     try:
         validated = OmegaConf.merge(OmegaConf.structured(OpenGigaFlowConfig), dict(config))
         missing_keys = sorted(OmegaConf.missing_keys(validated))
