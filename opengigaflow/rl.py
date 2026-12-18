@@ -1195,8 +1195,9 @@ class SwanLabLogger:
 
         self.swanlab = swanlab
         self.run_id = args["run_name"]
+        swanlab_id = os.environ.get("SWANLAB_RESUME_ID") or self.run_id
         swanlab.init(
-            id=self.run_id,
+            id=swanlab_id,
             experiment_name=self.run_id,
             project=args["swanlab_project"],
             group=args["swanlab_group"],
@@ -2253,7 +2254,10 @@ def train_fastdsac(args, logger=None):
             )
 
         learner = drive_torch.build_fastdsac_drive(vecenv.driver_env, args["policy"], learner_args, device)
+        warm_start_agent_steps = 0
         if weights is not None:
+            if os.environ.get("FASTDSAC_WARM_START_KEEP_STEPS", "").lower() in ("1", "true", "yes"):
+                warm_start_agent_steps = int(weights.get("stats", {}).get("agent_steps", 0))
             try:
                 load_fastdsac_weights(learner, weights)
             except RuntimeError as exc:
@@ -2284,9 +2288,13 @@ def train_fastdsac(args, logger=None):
         best_path = os.path.join(os.path.abspath(run_dir), FASTDSAC_BEST_MODEL_PATH)
         if os.path.isfile(best_path):
             best_score = torch.load(best_path, map_location="cpu", weights_only=True, mmap=True)["best_score"]
-        stats = dict(agent_steps=0, valid_transitions=0, sampled_transitions=0, updates=0, losses={},
+        stats = dict(agent_steps=warm_start_agent_steps, valid_transitions=0, sampled_transitions=0, updates=0, losses={},
                      update_credit=0.0, actor_updates=0, alpha_updates=0, target_updates=0)
-        last_snapshot_bucket = 0
+        last_snapshot_bucket = (
+            warm_start_agent_steps // learner_args.snapshot_interval_steps
+            if warm_start_agent_steps and learner_args.snapshot_interval_steps
+            else 0
+        )
         if state is not None:
             start_round, stats = restore_fastdsac_checkpoint(state, learner, replay, args)
             if learner_args.snapshot_interval_steps:
