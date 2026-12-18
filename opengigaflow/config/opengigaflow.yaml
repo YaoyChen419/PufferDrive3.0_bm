@@ -301,6 +301,8 @@ train:
   data_dir: experiments
   resume_state_path: null
   checkpoint_interval: 50
+  # Historical weights every N agent-steps; null or 0 disables snapshots.
+  snapshot_interval_steps: null
   # auto = vec.num_envs * env.num_agents * bptt_horizon
   batch_size: auto
   # Lower bound on the batch size in transitions. Null means no lower bound.

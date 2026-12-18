@@ -356,6 +356,7 @@ class TrainingConfig:
     data_dir: str = _constrained_field(NONEMPTY_STRING_CONSTRAINT)
     resume_state_path: str | None = MISSING
     checkpoint_interval: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
+    snapshot_interval_steps: int | None = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=None)
     batch_size: int | str = MISSING
     min_batch_size: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT)
     minibatch_size: int = _constrained_field(POSITIVE_INT_CONSTRAINT)
@@ -569,6 +570,12 @@ def normalize_opengigaflow_config(config, context="load"):
     """Validate config structure and types, then return a normalized plain dictionary."""
     if not isinstance(config, Mapping):
         _raise_config_error(context, "root", "must be a mapping")
+    train = config.get("train")
+    if isinstance(train, Mapping):
+        _validate_value_constraint(
+            train.get("snapshot_interval_steps"), NONNEGATIVE_INT_CONSTRAINT, context,
+            "train.snapshot_interval_steps",
+        )
     fastdsac = config.get("fastdsac")
     if isinstance(fastdsac, Mapping):
         _validate_value_constraint(

@@ -428,6 +428,8 @@ class PPOTrainer(TrainingDashboard):
                 vecenv.pin_observations()
         self.epoch = 0
         self.global_step = 0
+        self.snapshot_interval_steps = config.get("snapshot_interval_steps")
+        self.last_snapshot_bucket = 0
         self.last_log_step = 0
         self.last_log_time = time.time()
         self.start_time = time.time()
@@ -456,6 +458,10 @@ class PPOTrainer(TrainingDashboard):
         self.scheduler.load_state_dict(state["scheduler_state_dict"])
         self.epoch = state["epoch"]
         self.global_step = state["global_step"]
+        if self.snapshot_interval_steps:
+            self.last_snapshot_bucket = self.global_step // self.snapshot_interval_steps
+            if state.get("snapshot_interval_steps") == self.snapshot_interval_steps:
+                self.last_snapshot_bucket = state.get("last_snapshot_bucket", self.last_snapshot_bucket)
         self.last_log_step = self.global_step
         self.best_score = state["best_score"]
         self.ema_max = state["ema_max"]
@@ -593,6 +599,11 @@ class PPOTrainer(TrainingDashboard):
             self.update_seconds = 0.0
             self.trained_transition_count = 0
             profile.clear()
+
+        if self.snapshot_interval_steps and self.global_step >= (self.last_snapshot_bucket + 1) * self.snapshot_interval_steps:
+            current_bucket = self.global_step // self.snapshot_interval_steps
+            self.save_policy_snapshot(current_bucket * self.snapshot_interval_steps)
+            self.last_snapshot_bucket = current_bucket
 
         if self.epoch % config["checkpoint_interval"] == 0 or done_training:
             self.save_checkpoint()
@@ -877,6 +888,13 @@ class PPOTrainer(TrainingDashboard):
         os.replace(path + ".tmp", path)
         return path
 
+    def save_policy_snapshot(self, milestone_steps):
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return
+        snapshots_dir = os.path.join(self.config["data_dir"], "snapshots")
+        path = os.path.join(snapshots_dir, f"ppo_model_step_{milestone_steps:013d}.pt")
+        save_atomic_snapshot(path, self.uncompiled_policy.state_dict)
+
     def save_checkpoint(self):
         distributed = torch.distributed.is_initialized()
         rng_state = capture_rng_state(local_cuda=distributed)
@@ -923,6 +941,9 @@ class PPOTrainer(TrainingDashboard):
             "rng_state": rng_state,
             "rank_rng_states": rank_rng_states,
         }
+        if self.snapshot_interval_steps:
+            state["snapshot_interval_steps"] = self.snapshot_interval_steps
+            state["last_snapshot_bucket"] = self.last_snapshot_bucket
         state_path = os.path.join(path, "trainer_state.pt")
         torch.save(state, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
@@ -1626,11 +1647,16 @@ def fastdsac_model_state(args, learner, stats):
 
 
 def save_fastdsac_snapshot(args, learner, stats, milestone_steps):
+    snapshots_dir = os.path.join(args["train"]["data_dir"], "snapshots")
+    path = os.path.join(snapshots_dir, f"fastdsac_model_step_{milestone_steps:013d}.pt")
+    save_atomic_snapshot(path, lambda: fastdsac_model_state(args, learner, stats))
+
+
+def save_atomic_snapshot(path, model_state):
     import fcntl
 
-    snapshots_dir = os.path.join(args["train"]["data_dir"], "snapshots")
+    snapshots_dir = os.path.dirname(path)
     os.makedirs(snapshots_dir, exist_ok=True)
-    path = os.path.join(snapshots_dir, f"fastdsac_model_step_{milestone_steps:013d}.pt")
     directory_fd = os.open(snapshots_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         # Serialize the existence check and replace for writers sharing the run directory.
@@ -1639,7 +1665,7 @@ def save_fastdsac_snapshot(args, learner, stats, milestone_steps):
             return
         tmp_path = path + ".tmp"
         try:
-            torch.save(fastdsac_model_state(args, learner, stats), tmp_path)
+            torch.save(model_state(), tmp_path)
             os.replace(tmp_path, path)
         finally:
             if os.path.exists(tmp_path):

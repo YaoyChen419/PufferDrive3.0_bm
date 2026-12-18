@@ -381,3 +381,86 @@ def test_fastdsac_zero_disables_snapshots(tmp_path, training_config):
 def test_fastdsac_invalid_snapshot_interval(tmp_path, training_config, value):
     with pytest.raises(APIUsageError, match=r"fastdsac\.snapshot_interval_steps"):
         fastdsac_config(training_config, tmp_path, **{"fastdsac.snapshot_interval_steps": value})
+
+
+@pytest.mark.parametrize("interval", [None, 0])
+def test_ppo_snapshots_disabled(tmp_path, training_config, interval):
+    options = {} if interval is None else {"train.snapshot_interval_steps": interval}
+    rl.train(rl.ENV_NAME, training_config(tmp_path, **options))
+    assert not (tmp_path / "snapshots").exists()
+    assert "last_snapshot_bucket" not in load_state(tmp_path / "trainer_state.pt")
+
+
+def test_ppo_snapshots_and_loading(tmp_path, monkeypatch, training_config):
+    run_dir = tmp_path / "ppo"
+    options = {"train.snapshot_interval_steps": 10}
+    args = training_config(run_dir, **options)
+    rl.train(rl.ENV_NAME, args)
+    snapshots = sorted((run_dir / "snapshots").iterdir())
+    assert [path.name for path in snapshots] == [
+        f"ppo_model_step_{step:013d}.pt" for step in (10, 30)
+    ]
+    weights = load_state(snapshots[-1])
+    assert_exact(weights, load_state(run_dir / "final_model.pt"))
+    original_files = {path: path.read_bytes() for path in snapshots}
+    args["load_model_path"] = str(snapshots[-1])
+    eval_args, config_path = rl.drive_benchmark.load_checkpoint_architecture(args)
+    assert config_path == str(run_dir / "config.yaml")
+    vecenv = rl.load_env(eval_args)
+    try:
+        eval_policy = rl.load_policy(eval_args, vecenv)
+        cosim_config = rl.drive_arch.load_checkpoint_config(rl.drive_arch.checkpoint_config_path(snapshots[-1]))
+        cosim_policy = rl.drive_arch.load_cosim_policy(vecenv.driver_env, cosim_config, weights, "cpu")
+        assert_exact(eval_policy.state_dict(), weights)
+        assert_exact(cosim_policy.state_dict(), weights)
+    finally:
+        vecenv.close()
+
+    # Load a historical snapshot with a new optimizer and attempt its milestone again.
+    target = tmp_path / "warm"
+    evaluate = rl.PPOTrainer.evaluate
+
+    def observe(trainer):
+        if trainer.epoch == 0:
+            assert_exact(trainer.uncompiled_policy.state_dict(), load_state(snapshots[0]))
+            assert not trainer.optimizer.state
+        return evaluate(trainer)
+
+    monkeypatch.setattr(rl.PPOTrainer, "evaluate", observe)
+    rl.train(rl.ENV_NAME, training_config(target, load_model_path=str(snapshots[0]), **options))
+    rl.save_atomic_snapshot(str(snapshots[0]), lambda: weights)
+    assert all(path.read_bytes() == original for path, original in original_files.items())
+
+
+@pytest.mark.parametrize("resume_interval,legacy,expected", [(10, False, [40, 60]), (7, False, [42, 63]), (10, True, [40, 60])])
+def test_ppo_snapshot_resume(tmp_path, monkeypatch, training_config, resume_interval, legacy, expected):
+    rl.train(rl.ENV_NAME, training_config(tmp_path, **{"train.snapshot_interval_steps": 10}))
+    state_path = tmp_path / "trainer_state.pt"
+    state = load_state(state_path)
+    assert state["snapshot_interval_steps"] == 10
+    assert state["last_snapshot_bucket"] == 3
+    if legacy:
+        del state["snapshot_interval_steps"]
+        del state["last_snapshot_bucket"]
+        torch.save(state, state_path)
+    original_files = {path: path.read_bytes() for path in (tmp_path / "snapshots").iterdir()}
+    milestones = []
+    save_snapshot = rl.PPOTrainer.save_policy_snapshot
+
+    def observe(trainer, milestone_steps):
+        milestones.append(milestone_steps)
+        return save_snapshot(trainer, milestone_steps)
+
+    monkeypatch.setattr(rl.PPOTrainer, "save_policy_snapshot", observe)
+    rl.train(rl.ENV_NAME, training_config(tmp_path, **{"train.snapshot_interval_steps": resume_interval}))
+    assert milestones == expected
+    state = load_state(state_path)
+    assert state["snapshot_interval_steps"] == resume_interval
+    assert state["last_snapshot_bucket"] == 64 // resume_interval
+    assert all(path.read_bytes() == original for path, original in original_files.items())
+
+
+@pytest.mark.parametrize("value", [-1, "true", "1.5", "'1000'", "[1000]"])
+def test_ppo_invalid_snapshot_interval(tmp_path, training_config, value):
+    with pytest.raises(APIUsageError, match=r"train\.snapshot_interval_steps"):
+        training_config(tmp_path, **{"train.snapshot_interval_steps": value})

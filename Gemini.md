@@ -151,3 +151,66 @@
 本次本地文件为 `tests/unit_tests/test_fastdsac_stability_local.py`，不提交或推送。覆盖随机混合轨迹中的连续步、终止、截断、跳步、单帧、环形覆盖及 `n_steps=1/3`，逐元素比较完整采样结果；同时覆盖边界表扩容、序列化恢复、初始字节预估与实际张量字节数、LayerNorm 权重结构校验、日志轮诊断、温度夹紧及目标动作截断的 log_prob 偏移。
 
 CUDA 下对 compact head 与 LayerNorm 各开关组合运行 `torch.compile(fullgraph=True)`，分别使用 `default` 和 `reduce-overhead`，连续三轮前向与反向，检查 graph break 为空且唯一图数量为 1。使用已有 `/home/cyy/projects/PufferDrive/.venv` 的 PyTorch `2.13.0+cu130`；当前 checkout 没有 `.venv`。本次检查不包含长时间训练或 24G 整体启动占用测量。
+
+
+## PPO 与 FastDSAC 模型保存及历史快照
+
+每个 run 的文件位于 `experiments/<run>/`，其 `config.yaml` 记录网络与环境配置。以下路径均相对于 run 目录。
+
+### PPO
+
+| 文件 | 用途 |
+|---|---|
+| `models/model_*.pt` | 周期保存的纯 policy 权重，按 epoch 命名，每次保存清理旧文件，仅留最新。 |
+| `best_models/best_trainer_state_*.pt` | 当前最高训练 score 对应的纯 policy 权重，仅留最佳。 |
+| `trainer_state.pt` | 完整续跑状态，含 policy、optimizer、scheduler、epoch、global_step、最佳分数和 RNG 等。 |
+| `final_model.pt` | 训练段结束时输出的最新纯 policy 权重，文件名可由 `train.final_model_name` 设置。 |
+| `snapshots/ppo_model_step_*.pt` | 按 agent-steps 里程碑保存的历史纯 policy 权重。 |
+
+设置 `train.snapshot_interval_steps=10000000000`，即每 10B agent-steps 保存一次历史权重。默认 null，0 也关闭。只接受非负整数或 null。每个 epoch 结束检查里程碑，若一次跨过多个间隔，保存最新跨过的里程碑对应的模型。文件名使用 13 位零填充的里程碑步数，例如 `ppo_model_step_0010000000000.pt`。仅 rank 0 写入，步数沿用 PPO trainer 的 global_step。
+
+续跑时，同间隔读取 `trainer_state.pt` 中的 last_snapshot_bucket；旧状态缺少字段、或者更换间隔时，按恢复步数整除当前间隔重新计算。再次启动同一 run 时需继续传入所需快照间隔。使用 `load_model_path` 加载权重时，如果权重与同 run 的 trainer_state.pt 完全匹配，沿用现有自动配对续跑机制，否则从权重开启新的 optimizer 和 schedule。
+
+```bash
+source .venv/bin/activate
+opengigaflow train run_name=ppo_10b train.snapshot_interval_steps=10000000000
+# 续跑时重复使用原 run_name 和快照间隔
+opengigaflow train run_name=ppo_10b train.snapshot_interval_steps=10000000000
+```
+
+### FastDSAC
+
+| 文件 | 用途 |
+|---|---|
+| `models/fastdsac_model.pt` | 最新模型，包含 actor、critic、target_critic、log_alpha、配置和训练统计。 |
+| `best_models/best_fastdsac_model.pt` | 当前最高训练 score 的模型。 |
+| `fastdsac_model.pt` | 训练段结束时输出的最新模型。 |
+| `trainer_state.pt` | `fastdsac.checkpoint_format=full` 时存储完整训练状态，包含 replay、优化器、进度和随机状态等。 |
+| `snapshots/fastdsac_model_step_*.pt` | 历史模型，格式与最新模型一致。 |
+
+`fastdsac.checkpoint_format=weights` 保存模型权重及其配置和统计，`full` 额外保存完整续跑状态。使用 `load_model_path` 热启动时加载模型权重，以新 replay 重新预热，学习率与目标熵退火从预热结束后开始。完整续跑通过 trainer_state.pt 恢复，包括 replay 与快照进度。
+
+`fastdsac.snapshot_interval_steps` 的单位、默认关闭和里程碑命名方式与 PPO 一致。FastDSAC 在每轮采集与更新完成后检查，跨过多个间隔时保存最新跨过的里程碑。full 续跑同间隔恢复 last_snapshot_bucket，旧状态或更改间隔时按已采集 agent-steps 重算。未显式指定间隔时，完整续跑继承已保存的间隔。
+
+```bash
+opengigaflow train fastdsac.enabled=true run_name=fastdsac_10b fastdsac.snapshot_interval_steps=10000000000
+```
+
+### 原子写入与评估
+
+两种历史快照共用目录级 flock 排他锁。持锁检查目标文件（包括符号链接），已存在直接跳过；新文件写入同目录 .tmp 后用 os.replace 原子提交，finally 清理临时文件。历史快照独立于 models/，周期保存与最佳模型维护均不会清理 snapshots/。
+
+PPO 与 FastDSAC 的快照可直接用于以下评估，将 CKPT 指向对应 run 中实际保存的快照，保留上一级 run 的 config.yaml。CARLA 按脚本要求配置 CARLA_ROOT、GARAGE_WORK_DIR、GARAGE_PY 与 SERVER_PY。
+
+```bash
+RUN_DIR=experiments/ppo_10b
+CKPT="$RUN_DIR/snapshots/ppo_model_step_0010000000000.pt"
+opengigaflow eval selfplay_fast load_model_path="$CKPT"
+
+# CARLA longest6 v1 (Slurm)
+mkdir -p experiments/logs
+RUN_DIR="$RUN_DIR" CKPT="$PWD/$CKPT" sbatch scripts/slurm/eval_longest6_v1.sh
+
+# FastDSAC 使用相同评估命令，改为对应目录和快照文件
+# experiments/fastdsac_10b/snapshots/fastdsac_model_step_0010000000000.pt
+```
