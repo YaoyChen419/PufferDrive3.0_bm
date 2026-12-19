@@ -1629,7 +1629,7 @@ FASTDSAC_SCHEDULERS = ("actor_scheduler", "q_scheduler", "alpha_scheduler")
 FASTDSAC_BEST_MODEL_PATH = os.path.join("best_models", "best_fastdsac_model.pt")
 FASTDSAC_WEIGHT_ARCHITECTURE = (
     "actor_hidden_dim", "critic_hidden_dim", "critic_backbone", "critic_obs_embed_dim",
-    "critic_action_embed_dim", "compact_heads", "critic_head_layer_norm", "action_distribution",
+    "critic_action_embed_dim", "compact_heads", "critic_head_layer_norm", "action_distribution", "two_scale_critic_enabled",
 )
 
 
@@ -1697,7 +1697,7 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
             "optimizers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_OPTIMIZERS},
             "schedulers": {name: getattr(learner, name).state_dict() for name in FASTDSAC_SCHEDULERS},
             "scaler": learner.scaler.state_dict(),
-            "meanstd": {name: learner.meanstd.get(name) for name in ("mean_std1", "mean_std2")},
+            "meanstd": {name: learner.meanstd.get(name) for name in learner.meanstd.keys()},
             "target_entropy": learner.target_entropy_tensor,
             "replay": replay.checkpoint_state(),
             "rng_state": capture_rng_state(),
@@ -2011,6 +2011,7 @@ def resolve_fastdsac_settings(config, defaults):
         "gamma", "bias", "initial_alpha", "auto_alpha", "target_entropy", "target_entropy_end",
         "target_entropy_anneal_steps", "target_entropy_anneal_start_frac", "reward_scale", "sigma_ema_decay",
         "action_distribution", "critic_clip_actions", "critic_backbone", "compact_heads", "critic_head_layer_norm", "replay_compact_next_obs", "weight_decay",
+        "two_scale_critic_enabled", "two_scale_event_threshold", "two_scale_dense_bias", "two_scale_dense_loss_weight",
         "critic_pal_enabled", "critic_pal_alpha", "critic_pal_min_td", "critic_pal_max_weight",
         "replay_prescreen_enabled",
         "replay_prescreen_oversample_factor",
@@ -2104,7 +2105,7 @@ def train_fastdsac(args, logger=None):
 
     width_fields = ("actor_hidden_dim", "critic_hidden_dim")
     embed_fields = ("critic_obs_embed_dim", "critic_action_embed_dim")
-    network_fields = (*width_fields, *embed_fields, "critic_backbone", "compact_heads", "critic_head_layer_norm", "replay_compact_next_obs")
+    network_fields = (*width_fields, *embed_fields, "critic_backbone", "compact_heads", "critic_head_layer_norm", "replay_compact_next_obs", "two_scale_critic_enabled")
     explicit = {arg.partition("=")[0].lstrip("+") for arg in sys.argv[1:] if "=" in arg}
     width_source = {key: "CLI" if f"fastdsac.{key}" in explicit else "fastdsac config" for key in width_fields}
     saved_args = None
@@ -2275,6 +2276,8 @@ def train_fastdsac(args, logger=None):
         replay_options = dict(
             observation_dtype=observation_dtype, n_steps=num_steps, gamma=learner_args.gamma,
             replay_compact_next_obs=learner_args.replay_compact_next_obs,
+            two_scale_critic_enabled=learner_args.two_scale_critic_enabled,
+            two_scale_event_threshold=learner_args.two_scale_event_threshold,
             reward_transform=normalize_training_rewards if train_config["normalize_rewards"] else None,
         )
         if learner_args.replay_prescreen_enabled:

@@ -149,6 +149,7 @@ class GaussianQNetwork(nn.Module):
         *,
         compact_head: bool = False,
         head_layer_norm: bool = False,
+        two_scale_critic_enabled: bool = False,
     ):
         super().__init__()
         if compact_head:
@@ -181,13 +182,31 @@ class GaussianQNetwork(nn.Module):
                     and isinstance(original[index + 1], nn.GELU) else (layer,)
                 )]
                 setattr(self, name, nn.Sequential(*layers))
+        self.two_scale_critic_enabled = two_scale_critic_enabled
+        if two_scale_critic_enabled:
+            self.mu_dn = nn.Linear(self.mu[-1].in_features, 1, device=device)
+            self.std_dn = nn.Linear(self.std[-1].in_features, 1, device=device)
         self.v_min = v_min
         self.v_max = v_max
 
     def forward(
         self, obs: torch.Tensor, actions: torch.Tensor, *, mean_only: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ):
         x = self.net(torch.cat([obs, actions], 1))
+        if self.two_scale_critic_enabled:
+            mean_features = x
+            for layer in list(self.mu.children())[:-1]:
+                mean_features = layer(mean_features)
+            mean = self.mu[-1](mean_features).clamp(self.v_min, self.v_max).squeeze(-1)
+            mean_dn = self.mu_dn(mean_features).clamp(self.v_min, self.v_max).squeeze(-1)
+            if mean_only:
+                return mean + mean_dn, None
+            std_features = x
+            for layer in list(self.std.children())[:-1]:
+                std_features = layer(std_features)
+            std = F.softplus(self.std[-1](std_features)).squeeze(-1)
+            std_dn = F.softplus(self.std_dn(std_features)).squeeze(-1)
+            return mean, std, mean_dn, std_dn
         mean = torch.clamp(self.mu(x), self.v_min, self.v_max).squeeze(-1)
         if mean_only:
             return mean, None
@@ -208,6 +227,7 @@ class Critic(nn.Module):
         *,
         compact_head: bool = False,
         head_layer_norm: bool = False,
+        two_scale_critic_enabled: bool = False,
     ):
         super().__init__()
         self.qnet1 = GaussianQNetwork(
@@ -219,6 +239,7 @@ class Critic(nn.Module):
             device=device,
             compact_head=compact_head,
             head_layer_norm=head_layer_norm,
+            two_scale_critic_enabled=two_scale_critic_enabled,
         )
         self.qnet2 = GaussianQNetwork(
             n_obs=n_obs,
@@ -229,6 +250,7 @@ class Critic(nn.Module):
             device=device,
             compact_head=compact_head,
             head_layer_norm=head_layer_norm,
+            two_scale_critic_enabled=two_scale_critic_enabled,
         )
         self.device = device
 
@@ -430,6 +452,10 @@ class BaseArgs:
     auto_alpha: bool = True
     action_distribution: str = "gaussian"
     critic_clip_actions: bool = False
+    two_scale_critic_enabled: bool = False
+    two_scale_event_threshold: float = 0.25
+    two_scale_dense_bias: float = 0.001
+    two_scale_dense_loss_weight: float = 1.0
     reward_scale: float = 1.0
     sigma_ema_decay: float = 0.995
 
@@ -510,6 +536,10 @@ class BaseArgs:
 
     def __post_init__(self):
         validate_prescreen_settings(vars(self))
+        for name in ("two_scale_event_threshold", "two_scale_dense_bias", "two_scale_dense_loss_weight"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
         if not 0.0 <= self.critic_td_filter_leak_fraction <= 1.0:
             raise ValueError("critic_td_filter_leak_fraction must be in [0.0, 1.0]")
         if self.target_entropy_end is not None and not math.isfinite(self.target_entropy_end):
@@ -672,6 +702,9 @@ def _validate_checkpoint_model_settings(settings, model):
             if not widths:
                 raise ValueError(f"Cannot recover FastDSAC {field} from checkpoint weights")
             settings[field] = widths.pop()
+    has_dense = [any(key.startswith(f"{prefix}mu_dn.") for key in critic_weights) for prefix in q_head_prefixes]
+    if any(has_dense) != all(has_dense) or bool(settings.get("two_scale_critic_enabled", False)) != all(has_dense):
+        raise ValueError("FastDSAC checkpoint two_scale_critic_enabled does not match weights")
     has_norm = any(f"{prefix}net.1.weight" in critic_weights for prefix in q_head_prefixes)
     if bool(settings.get("critic_head_layer_norm", False)) != has_norm:
         raise ValueError("FastDSAC checkpoint critic_head_layer_norm does not match weights")
@@ -1120,12 +1153,15 @@ class FastDSACReplay(SimpleReplayBuffer):
     def __init__(
         self, n_env, buffer_size, n_obs, n_act, device, *, observation_dtype=torch.float32,
         n_steps=1, gamma=0.99, reward_transform=None, replay_compact_next_obs=False,
+        two_scale_critic_enabled=False, two_scale_event_threshold=0.25,
     ):
         super().__init__(
             n_env, buffer_size, n_obs, n_act, n_obs, device=device, observation_dtype=observation_dtype,
             n_steps=n_steps, gamma=gamma, compact_next_obs=replay_compact_next_obs,
         )
         self.reward_transform = reward_transform
+        self.two_scale_critic_enabled = two_scale_critic_enabled
+        self.two_scale_event_threshold = two_scale_event_threshold
         self.replay_compact_next_obs = replay_compact_next_obs
         if replay_compact_next_obs:
             capacity = max(n_env * 2, int(n_env * buffer_size * 0.04))
@@ -1280,14 +1316,26 @@ class FastDSACReplay(SimpleReplayBuffer):
             end_positions = window.gather(-1, end_indices).squeeze(-1)
             dones = window_dones.gather(-1, end_indices).flatten()
             rewards = self.rewards[window_ids, window]
+            if self.two_scale_critic_enabled:
+                events = (rewards.abs() >= self.two_scale_event_threshold) | window_dones.bool()
             if self.reward_transform is not None:
                 rewards = self.reward_transform(rewards)
+            if self.two_scale_critic_enabled:
+                event_rewards = rewards.masked_fill(~events, 0)
+                dense_rewards = rewards - event_rewards
+                rewards_ev = (event_rewards.masked_fill(~valid, 0) * self.reward_discounts).sum(dim=-1).flatten()
+                rewards_dn = (dense_rewards.masked_fill(~valid, 0) * self.reward_discounts).sum(dim=-1).flatten()
             rewards = (rewards.masked_fill(~valid, 0) * self.reward_discounts).sum(dim=-1).flatten()
         else:
             dones = self.dones[ids, positions].flatten()
             rewards = self.rewards[ids, positions].flatten()
+            if self.two_scale_critic_enabled:
+                events = (rewards.abs() >= self.two_scale_event_threshold) | dones.bool()
             if self.reward_transform is not None:
                 rewards = self.reward_transform(rewards)
+            if self.two_scale_critic_enabled:
+                rewards_ev = rewards.masked_fill(~events, 0)
+                rewards_dn = rewards - rewards_ev
 
         if self.replay_compact_next_obs:
             ptr = self.boundary_ptr[ids, end_positions].long()
@@ -1310,6 +1358,9 @@ class FastDSACReplay(SimpleReplayBuffer):
             },
             batch_size=[dones.numel()],
         )
+        if self.two_scale_critic_enabled:
+            batch["next", "rewards_ev"] = rewards_ev
+            batch["next", "rewards_dn"] = rewards_dn
         if self.n_steps > 1:
             batch["next", "effective_n_steps"] = effective_n_steps.flatten()
         return batch
@@ -1664,6 +1715,17 @@ def upgrade_legacy_optimizer_state(optimizer: optim.Optimizer, state_dict, param
     return {**state_dict, "param_groups": groups}
 
 
+def two_scale_gaussian_terms(mean, std, td, target_sample, mean_std, bias):
+    detached_std = std.detach()
+    td_bound = 3 * mean_std
+    bounded = mean.detach() + (target_sample - mean.detach()).clamp(-td_bound, td_bound)
+    return (mean_std.square() + bias) * (
+        -td / (detached_std.square() + bias) * mean
+        - ((mean.detach() - bounded).square() - detached_std.square())
+        / (detached_std.pow(3) + bias) * std
+    )
+
+
 @torch.no_grad()
 def compute_critic_priority_weights(
     td1: torch.Tensor,
@@ -1674,17 +1736,22 @@ def compute_critic_priority_weights(
     raw_rewards: torch.Tensor,
     args: BaseArgs,
     per_weights: torch.Tensor | None = None,
-    *, return_scores: bool = False,
+    *, return_scores: bool = False, combined_scores=None,
 ):
     """Compute scale-invariant TD scores, optional PAL/TD-filter normalized weights, and diagnostics."""
     if not (args.critic_pal_enabled or args.critic_td_filter_enabled):
+        if combined_scores is not None and return_scores:
+            return None, {}, combined_scores
         if args.replay_prescreen_enabled and return_scores:
             mean_std = 0.5 * (qf1_std_detach.float() + qf2_std_detach.float())
             scores = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std + args.bias))
             return None, {}, scores
         return (None, {}, None) if return_scores else (None, {})
-    mean_std_detach = 0.5 * (qf1_std_detach.float() + qf2_std_detach.float())
-    z = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std_detach + args.bias))
+    if combined_scores is None:
+        mean_std_detach = 0.5 * (qf1_std_detach.float() + qf2_std_detach.float())
+        z = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std_detach + args.bias))
+    else:
+        z = combined_scores
     td_norm_mean = z.mean()
     ones_scalar = torch.ones((), device=z.device, dtype=torch.float32)
 
@@ -1773,6 +1840,8 @@ def build_fastdsac(
     qnet_target = critic_factory()
     qnet_target.load_state_dict(qnet.state_dict())
     policy_q = getattr(qnet, "policy_values", qnet)
+    if args.two_scale_critic_enabled and isinstance(qnet, Critic):
+        policy_q = lambda observations, actions: qnet(observations, actions, mean_only=True)
     log_alpha = nn.Parameter(
         torch.log(torch.tensor(args.initial_alpha, dtype=torch.float32, device=device)),
         requires_grad=args.auto_alpha,
@@ -1855,7 +1924,7 @@ def build_fastdsac(
         return prev * (1.0 - tau) + tau * cur
 
 
-    def update_main(data, oldmean_std1, oldmean_std2, raw_rewards=None):
+    def update_main(data, oldmean_std1, oldmean_std2, raw_rewards=None, oldmean_std1_dn=None, oldmean_std2_dn=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -1884,94 +1953,167 @@ def build_fastdsac(
                 next_state_actions, next_log_prob = actor(
                     next_observations, clip=policy_noise
                 )
-            with torch.no_grad():
-                (qf1_target_next_value, qf1_target_next_std), (
-                    qf2_target_next_value,
-                    qf2_target_next_std,
-                ) = qnet_target(
-                    next_critic_observations,
-                    next_state_actions.clamp(-1.0, 1.0) if args.critic_clip_actions else next_state_actions,
+            scale_metrics = {}
+            if args.two_scale_critic_enabled:
+                with torch.no_grad():
+                    target1, target2 = qnet_target(
+                        next_critic_observations,
+                        next_state_actions.clamp(-1.0, 1.0) if args.critic_clip_actions else next_state_actions,
+                    )
+                    total1 = target1[0] + target1[2]
+                    total2 = target2[0] + target2[2]
+                    # CDQ selects both components from the same twin by its total mean.
+                    select_first = total1 < total2
+                    alpha = log_alpha.exp().detach()
+                    bootstrap_discount = bootstrap * discount
+                    entropy_cost = alpha * next_log_prob
+                critic_actions = actions.clamp(-1.0, 1.0) if args.critic_clip_actions else actions
+                current1, current2 = qnet(critic_observations, critic_actions)
+                losses, scores, errors, emas, terms = [], [], [], [], []
+                for offset, route, bias, previous1, previous2 in (
+                    (0, "ev", args.bias, oldmean_std1, oldmean_std2),
+                    (2, "dn", args.two_scale_dense_bias, oldmean_std1_dn, oldmean_std2_dn),
+                ):
+                    mean1, std1 = current1[offset:offset + 2]
+                    mean2, std2 = current2[offset:offset + 2]
+                    with torch.no_grad():
+                        target_mean1, target_std1 = target1[offset:offset + 2]
+                        target_mean2, target_std2 = target2[offset:offset + 2]
+                        _, _, sample1 = q_evaluate(target_mean1, target_std1)
+                        _, _, sample2 = q_evaluate(target_mean2, target_std2)
+                        next_mean = torch.where(select_first, target_mean1, target_mean2) if args.use_cdq else (target_mean1 + target_mean2) * 0.5
+                        next_sample = torch.where(select_first, sample1, sample2) if args.use_cdq else (sample1 + sample2) * 0.5
+                        route_reward = data["next", "rewards_" + route]
+                        entropy = entropy_cost if offset == 0 else 0.0
+                        target_mean = route_reward + bootstrap_discount * (next_mean - entropy)
+                        target_sample = route_reward + bootstrap_discount * (next_sample - entropy)
+                        tau = 1.0 - args.sigma_ema_decay
+                        ema1 = ema_update_tensor(previous1, std1, tau, std1.device, std1.dtype)
+                        ema2 = ema_update_tensor(previous2, std2, tau, std2.device, std2.dtype)
+                        td_first, td_second = target_mean - mean1, target_mean - mean2
+                        score = (td_first.abs().float() + td_second.abs().float()) / (
+                            std1.detach().float() + std2.detach().float() + 2.0 * bias
+                        )
+                    terms.append((
+                        two_scale_gaussian_terms(mean1, std1, td_first, target_sample, ema1, bias),
+                        two_scale_gaussian_terms(mean2, std2, td_second, target_sample, ema2, bias),
+                    ))
+                    scores.append(score)
+                    errors.append((td_first, td_second))
+                    emas.append((ema1, ema2))
+                    scale_metrics.update({
+                        "q_" + route + "_mean": ((mean1 + mean2) * 0.5).mean().detach(),
+                        "q_" + route + "_std": ((std1 + std2) * 0.5).mean().detach(),
+                        "td_norm_" + route: score.mean(),
+                    })
+                td_scores = torch.maximum(scores[0], scores[1])
+                td1, td2 = errors[0][0] + errors[1][0], errors[0][1] + errors[1][1]
+                qf1, qf2 = current1[0] + current1[2], current2[0] + current2[2]
+                per_weights = data.get("per_weights", None)
+                per_td_errors = td_scores if per_weights is not None else None
+                norm_w, priority_metrics, td_scores = compute_critic_priority_weights(
+                    td1, td2, current1[1].detach(), current2[1].detach(), bootstrap,
+                    raw_rewards, args, per_weights, return_scores=True, combined_scores=td_scores,
                 )
-                (
-                    qf1_target_next_value,
-                    qf1_target_next_std,
-                    qf1_target_next_value_sample,
-                ) = q_evaluate(qf1_target_next_value, qf1_target_next_std)
-                (
-                    qf2_target_next_value,
-                    qf2_target_next_std,
-                    qf2_target_next_value_sample,
-                ) = q_evaluate(qf2_target_next_value, qf2_target_next_std)
-                if args.use_cdq:
-                    qf_target_next_value_sample = torch.where(
-                        qf1_target_next_value < qf2_target_next_value,
+                weights = norm_w if norm_w is not None else per_weights
+                for route_terms in terms:
+                    losses.append(sum((term if weights is None else term * weights).mean() for term in route_terms))
+                qf_loss = losses[0] + args.two_scale_dense_loss_weight * losses[1]
+                mean_std1, mean_std2 = emas[0]
+                qf1_target_next_value = total1
+                scale_metrics.update({
+                    "mean_std1_dn": emas[1][0], "mean_std2_dn": emas[1][1],
+                    "qf_loss_ev": losses[0].detach(), "qf_loss_dn": losses[1].detach(),
+                })
+            else:
+                with torch.no_grad():
+                    (qf1_target_next_value, qf1_target_next_std), (
+                        qf2_target_next_value,
+                        qf2_target_next_std,
+                    ) = qnet_target(
+                        next_critic_observations,
+                        next_state_actions.clamp(-1.0, 1.0) if args.critic_clip_actions else next_state_actions,
+                    )
+                    (
+                        qf1_target_next_value,
+                        qf1_target_next_std,
                         qf1_target_next_value_sample,
+                    ) = q_evaluate(qf1_target_next_value, qf1_target_next_std)
+                    (
+                        qf2_target_next_value,
+                        qf2_target_next_std,
                         qf2_target_next_value_sample,
+                    ) = q_evaluate(qf2_target_next_value, qf2_target_next_std)
+                    if args.use_cdq:
+                        qf_target_next_value_sample = torch.where(
+                            qf1_target_next_value < qf2_target_next_value,
+                            qf1_target_next_value_sample,
+                            qf2_target_next_value_sample,
+                        )
+                        qf_target_next_value = torch.min(
+                            qf1_target_next_value, qf2_target_next_value
+                        )
+                    else:
+                        qf_target_next_value = 0.5 * (
+                            qf1_target_next_value + qf2_target_next_value
+                        )
+                        qf_target_next_value_sample = 0.5 * (
+                            qf1_target_next_value_sample + qf2_target_next_value_sample
+                        )
+                critic_actions = actions.clamp(-1.0, 1.0) if args.critic_clip_actions else actions
+                (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, critic_actions)
+                with torch.no_grad():
+                    tau_b = 0.005 if args.sigma_ema_decay == 0.995 else 1.0 - args.sigma_ema_decay
+                    mean_std1 = ema_update_tensor(
+                        oldmean_std1, qf1_std, tau_b, qf1_std.device, qf1_std.dtype
                     )
-                    qf_target_next_value = torch.min(
-                        qf1_target_next_value, qf2_target_next_value
+                    mean_std2 = ema_update_tensor(
+                        oldmean_std2, qf2_std, tau_b, qf2_std.device, qf2_std.dtype
                     )
-                else:
-                    qf_target_next_value = 0.5 * (
-                        qf1_target_next_value + qf2_target_next_value
-                    )
-                    qf_target_next_value_sample = 0.5 * (
-                        qf1_target_next_value_sample + qf2_target_next_value_sample
-                    )
-            critic_actions = actions.clamp(-1.0, 1.0) if args.critic_clip_actions else actions
-            (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, critic_actions)
-            with torch.no_grad():
-                tau_b = 0.005 if args.sigma_ema_decay == 0.995 else 1.0 - args.sigma_ema_decay
-                mean_std1 = ema_update_tensor(
-                    oldmean_std1, qf1_std, tau_b, qf1_std.device, qf1_std.dtype
+                    alpha = log_alpha.exp().detach()
+                    bootstrap_discount = bootstrap * discount
+                    entropy_cost = alpha * next_log_prob
+                    target_q = rewards + bootstrap_discount * (qf_target_next_value - entropy_cost)
+                    target_q_sample = rewards + bootstrap_discount * (qf_target_next_value_sample - entropy_cost)
+                    target_q1_bound = bound_target_q(target_q_sample, qf1, mean_std1)
+                    target_q2_bound = bound_target_q(target_q_sample, qf2, mean_std2)
+                    qf1_std_detach = torch.clamp(qf1_std, min=0.0).detach()
+                    qf2_std_detach = torch.clamp(qf2_std, min=0.0).detach()
+                    bias = args.bias
+                td1 = (target_q - qf1).detach()
+                td2 = (target_q - qf2).detach()
+                qf1_terms = (
+                    -td1
+                    / (torch.pow(qf1_std_detach, 2) + bias)
+                    * qf1
+                    - (torch.pow(qf1.detach() - target_q1_bound, 2) - qf1_std_detach.pow(2))
+                    / (torch.pow(qf1_std_detach, 3) + bias)
+                    * qf1_std
                 )
-                mean_std2 = ema_update_tensor(
-                    oldmean_std2, qf2_std, tau_b, qf2_std.device, qf2_std.dtype
+                qf2_terms = (
+                    -td2
+                    / (torch.pow(qf2_std_detach, 2) + bias)
+                    * qf2
+                    - (torch.pow(qf2.detach() - target_q2_bound, 2) - qf2_std_detach.pow(2))
+                    / (torch.pow(qf2_std_detach, 3) + bias)
+                    * qf2_std
                 )
-                alpha = log_alpha.exp().detach()
-                bootstrap_discount = bootstrap * discount
-                entropy_cost = alpha * next_log_prob
-                target_q = rewards + bootstrap_discount * (qf_target_next_value - entropy_cost)
-                target_q_sample = rewards + bootstrap_discount * (qf_target_next_value_sample - entropy_cost)
-                target_q1_bound = bound_target_q(target_q_sample, qf1, mean_std1)
-                target_q2_bound = bound_target_q(target_q_sample, qf2, mean_std2)
-                qf1_std_detach = torch.clamp(qf1_std, min=0.0).detach()
-                qf2_std_detach = torch.clamp(qf2_std, min=0.0).detach()
-                bias = args.bias
-            td1 = (target_q - qf1).detach()
-            td2 = (target_q - qf2).detach()
-            qf1_terms = (
-                -td1
-                / (torch.pow(qf1_std_detach, 2) + bias)
-                * qf1
-                - (torch.pow(qf1.detach() - target_q1_bound, 2) - qf1_std_detach.pow(2))
-                / (torch.pow(qf1_std_detach, 3) + bias)
-                * qf1_std
-            )
-            qf2_terms = (
-                -td2
-                / (torch.pow(qf2_std_detach, 2) + bias)
-                * qf2
-                - (torch.pow(qf2.detach() - target_q2_bound, 2) - qf2_std_detach.pow(2))
-                / (torch.pow(qf2_std_detach, 3) + bias)
-                * qf2_std
-            )
-            per_weights = data.get("per_weights", None)
-            per_td_errors = None
-            if per_weights is not None:
-                per_td_errors = (td1.float().abs() + td2.float().abs()) * 0.5
-            norm_w, priority_metrics, td_scores = compute_critic_priority_weights(
-                td1, td2, qf1_std_detach, qf2_std_detach, bootstrap, raw_rewards, args, per_weights, return_scores=True
-            )
-            if norm_w is not None:
-                qf1_terms = qf1_terms * norm_w
-                qf2_terms = qf2_terms * norm_w
-            elif per_weights is not None:
-                qf1_terms = qf1_terms * per_weights
-                qf2_terms = qf2_terms * per_weights
-            qf1_loss = (torch.pow(mean_std1, 2) + bias) * qf1_terms.mean()
-            qf2_loss = (torch.pow(mean_std2, 2) + bias) * qf2_terms.mean()
-            qf_loss = qf1_loss + qf2_loss
+                per_weights = data.get("per_weights", None)
+                per_td_errors = None
+                if per_weights is not None:
+                    per_td_errors = (td1.float().abs() + td2.float().abs()) * 0.5
+                norm_w, priority_metrics, td_scores = compute_critic_priority_weights(
+                    td1, td2, qf1_std_detach, qf2_std_detach, bootstrap, raw_rewards, args, per_weights, return_scores=True
+                )
+                if norm_w is not None:
+                    qf1_terms = qf1_terms * norm_w
+                    qf2_terms = qf2_terms * norm_w
+                elif per_weights is not None:
+                    qf1_terms = qf1_terms * per_weights
+                    qf2_terms = qf2_terms * per_weights
+                qf1_loss = (torch.pow(mean_std1, 2) + bias) * qf1_terms.mean()
+                qf2_loss = (torch.pow(mean_std2, 2) + bias) * qf2_terms.mean()
+                qf_loss = qf1_loss + qf2_loss
         q_optimizer.zero_grad(set_to_none=True)
         if use_scaler:
             scaler.scale(qf_loss).backward()
@@ -1999,6 +2141,7 @@ def build_fastdsac(
             "mean_std1": mean_std1.detach(),
             "mean_std2": mean_std2.detach(),
             **priority_metrics,
+            **scale_metrics,
         }, per_td_errors, (
             bootstrap, bootstrap_discount, alpha, next_log_prob, entropy_cost, td_scores,
             td1, td2, qf1.detach(), qf2.detach(),
@@ -2126,6 +2269,8 @@ def build_fastdsac(
         normalize_reward = reward_normalizer.forward
 
     meanstd = TensorDict({"mean_std1": None, "mean_std2": None})
+    if args.two_scale_critic_enabled:
+        meanstd.update({"mean_std1_dn": None, "mean_std2_dn": None})
 
     def update_schedule(global_step, update_index, critic_step):
         if args.num_updates > 1:
@@ -2163,9 +2308,20 @@ def build_fastdsac(
         raw_rewards = data["next"]["rewards"]
         rewards = normalize_reward(raw_rewards)
         data["next"]["rewards"] = rewards if args.reward_scale == 1.0 else rewards * args.reward_scale
-        critic_logs, per_td_errors, target = update_main(
-            data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards
-        )
+        if args.two_scale_critic_enabled:
+            for route in ("ev", "dn"):
+                key = ("next", "rewards_" + route)
+                data[key] = normalize_reward(data[key]) * args.reward_scale
+            critic_logs, per_td_errors, target = update_main(
+                data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards,
+                meanstd["mean_std1_dn"], meanstd["mean_std2_dn"],
+            )
+            for name in ("mean_std1_dn", "mean_std2_dn"):
+                meanstd[name] = critic_logs[name].clone()
+        else:
+            critic_logs, per_td_errors, target = update_main(
+                data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards
+            )
         if td_feedback is not None:
             td_feedback(target[5])
         # Clone outside torch.compile so CUDAGraphs (reduce-overhead) never alias state across steps.

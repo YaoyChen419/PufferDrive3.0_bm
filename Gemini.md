@@ -214,3 +214,61 @@ RUN_DIR="$RUN_DIR" CKPT="$PWD/$CKPT" sbatch scripts/slurm/eval_longest6_v1.sh
 # FastDSAC 使用相同评估命令，改为对应目录和快照文件
 # experiments/fastdsac_10b/snapshots/fastdsac_model_step_0010000000000.pt
 ```
+## TS-DSAC（Two-Scale Distributional Critic）
+
+### 设计与奖励分解
+
+FastDSAC 的单个高斯 Critic 同时学习大事件和小幅连续奖励。TS-DSAC 为每个 Q 网络增加独立的事件分布（Event）和稠密分布（Dense），让两路更新分别使用自己的预测标准差和 EMA。训练时保留环境原本的奖励权重。
+
+Replay 仍存储原有的单步奖励。在 _gather 中，以未经 reward_transform 和 reward_scale 的单步奖励 r 判断事件：
+
+- event = (abs(r) >= two_scale_event_threshold) OR done。
+- 将原本的奖励变换后的单步奖励 r' 全部交给事件路或稠密路。r_ev = where(event, r', 0)，r_dn = r' - r_ev。
+- 两路分别使用相同的有效窗口、终止截断规则和 gamma 聚合 n-step 回报，随后应用原有的 reward_scale 及可选的线性运行奖励归一化。
+- 基础 Replay、Cached TD Replay 及 PER Replay 共享此聚合过程。两路奖励只存在于采样后的 batch，Replay 的持久张量形状和存储字节数保持一致。
+
+有限单步奖励满足 r_ev + r_dn = r' 的逐元素精确恒等式。门槛基于奖励总量，因此某个转移同时包含大事件和塑形奖励时，整个单步奖励归到事件路。奖励抵消可能影响事件识别。独立浮点折扣求和和目标计算允许正常的舍入误差。
+
+### 双路 Critic 与数学等价性
+
+两个高斯 Q 网络各自输出 (mu_ev, std_ev, mu_dn, std_dn)，保留原 backbone、动作与观测编码器，以及均值与标准差各自的前置特征层，新增 Dense 路的两个最终线性投影。共享和独立 backbone 均接入此结构。每路均值使用 v_min/v_max 限制，标准差使用 softplus；紧凑头、LayerNorm 和 FP32 head 沿用原配置。Actor 的 policy_values 直接返回每个 twin 的 mu_ev + mu_dn。
+
+设 R_ev 和 R_dn 是同一个窗口的两路折扣回报，b 是原 bootstrap 掩码，d = gamma^n，alpha 是原温度。两路 Bellman 均值目标分别为：
+
+- T_ev = R_ev + b d (Q_next_ev - alpha log_pi)
+- T_dn = R_dn + b d Q_next_dn
+
+于是 T_ev + T_dn = R_ev + R_dn + b d (Q_next_ev + Q_next_dn - alpha log_pi)。当 use_cdq=true 时，使用两个 twin 的总均值比较，统一选择同一个 twin 的两个分量。关闭 CDQ 时，分别平均两个 twin 的对应分量。熵项仅计入事件路，Actor 继续优化完整 Q_total - alpha log_pi。
+
+这些等式保证实数算术下回报与 Bellman 均值目标对原奖励及熵目标的可加性。两路采用独立的分布拟合、独立采样、目标裁剪及方差 EMA，因此联合分布、参数梯度和学习轨迹会发生变化。两路均值的独立裁剪也会改变网络可表示的总均值范围。实际稠密路的方差收缩程度及 CARLA 分数需要通过训练与评估测量。
+
+每个分量沿用 FastDSAC 的 Gaussian NLL 梯度形式，独立维护 twin 的 mean_std EMA，并以 3 * mean_std 裁剪用于方差更新的采样目标。均值梯度的系数是 (mean_std^2 + bias) / (std^2 + bias)。降低 dense bias 可以放大局部 std 小于该路 EMA 时的小 TD 梯度；具体放大倍数取决于预测 std 与 EMA 的比值。Critic 总损失为 loss_ev + two_scale_dense_loss_weight * loss_dn。
+
+PAL、TD filter、PER 和 Cached TD prescreen 使用 z = max(z_ev, z_dn)。每路 z 由双 Q 的平均绝对 TD 除以该路平均标准差与对应 bias 之和得到。
+
+### 配置
+
+| fastdsac 配置 | 默认值 | 用途 |
+|---|---|---|
+| two_scale_critic_enabled | false | 启用双路 Critic 和采样奖励分解 |
+| two_scale_event_threshold | 0.25 | 原始单步奖励绝对值事件门槛 |
+| two_scale_dense_bias | 0.001 | Dense 路 DSAC 方差偏置 |
+| two_scale_dense_loss_weight | 1.0 | Dense 路 Critic 损失系数 |
+
+三个数值参数须为有限正数。关闭开关时使用原单头网络、奖励聚合及单头训练逻辑。模型权重中保存双路参数和配置，full 续跑文件额外保存四组 EMA、优化器、Replay 与原训练状态。weights 热启动使用匹配的 Critic 结构，并重新预热 Replay 和 EMA。旧 checkpoint 缺少双路配置时默认使用原单头结构。
+
+示例：
+
+```bash
+opengigaflow train fastdsac.enabled=true fastdsac.two_scale_critic_enabled=true run_name=ts_dsac
+```
+
+### 监控
+
+SwanLab 的 losses/fastdsac/ 下增加 q_ev_mean、q_ev_std、q_dn_mean、q_dn_std、qf_loss_ev、qf_loss_dn、td_norm_ev、td_norm_dn。四组 EMA 随 full checkpoint 一并保存。总 Critic loss、Actor loss 和原训练指标继续记录。
+
+### 验证
+
+本地测试覆盖原始门槛和 done 分类、单步精确分解、3-step 折扣聚合、Replay 存储、两种 head 布局、LayerNorm、双路前向反向、Actor 总均值、小方差梯度系数、旧配置、Shared/Independent weights 热启动和 full 续跑，Cached TD/PER 优先级反馈，以及 Shared/Independent 两种 Critic 的 CUDA reduce-overhead 双路更新。
+
+最终运行全部 test_fastdsac*.py（原有 86 项，新增 19 项），结果为 105 passed，15 条依赖弃用警告，耗时 68.99 秒。实际使用 WSL 中已有的 PyTorch 2.13.0+cu130 环境和 pytest，CUDA 可用。新增测试使用真实 Critic 更新、保存与恢复接口；未进行长时间自动驾驶训练、CARLA 评估或 SPS 测量。

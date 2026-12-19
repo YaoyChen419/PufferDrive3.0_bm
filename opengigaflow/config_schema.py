@@ -452,6 +452,10 @@ class FastDSACConfig:
     replay_compact_next_obs: bool = False
     critic_head_layer_norm: bool = False
     compact_heads: bool = False
+    two_scale_critic_enabled: bool = False
+    two_scale_event_threshold: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.25)
+    two_scale_dense_bias: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.001)
+    two_scale_dense_loss_weight: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1.0)
     backbone_layer_norm: bool = True
     checkpoint_format: FastDSACCheckpointFormat = FastDSACCheckpointFormat.full
     snapshot_interval_steps: int | None = _constrained_field(NONNEGATIVE_INT_CONSTRAINT, default=None)

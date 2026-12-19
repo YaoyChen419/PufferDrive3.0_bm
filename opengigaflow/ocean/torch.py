@@ -566,7 +566,10 @@ def fastdsac_matmul_flops(actor, critic, target_critic):
                 + action_encoder_backward_flops(branch.action_encoder)
                 + 2 * head_forward
             )
-            mean_head_forward = head_forward - sum(head_flops(q_head.std) for q_head in q_heads)
+            std_head_forward = sum(
+                head_flops(q_head.std) + head_flops(getattr(q_head, "std_dn", None)) for q_head in q_heads
+            )
+            mean_head_forward = head_forward - std_head_forward
             # In policy_values, backbone and obs_encoder carry no grad; action_encoder and mean Q heads run with
             # detached weights (1x forward + 1x input-grad backward).
             policy_forward_backward += (
@@ -657,6 +660,7 @@ def build_fastdsac_drive(env, policy_config, args, device):
         head = head_cls(
             head_obs_dim, head_act_dim, args.critic_hidden_dim, args.v_min, args.v_max, device,
             compact_head=args.compact_heads, head_layer_norm=args.critic_head_layer_norm,
+            two_scale_critic_enabled=args.two_scale_critic_enabled,
         )
         return FastDSACDriveCritic(
             backbone, head, fp32_heads, action_encoder=action_encoder, obs_encoder=obs_encoder
