@@ -427,12 +427,12 @@ class FastDSACDriveActor(nn.Module):
     def forward(self, observations, *, clip=None, saturation=None, return_distribution=False):
         return self.forward_features(self.backbone(observations), clip=clip, saturation=saturation, return_distribution=return_distribution)
 
-    def get_actions(self, observations, is_deterministic=False, *, return_log_prob=True):
+    def get_actions(self, observations, is_deterministic=False, *, return_log_prob=True, noise_scale: torch.Tensor | None = None):
         features = self.backbone(observations)
         if self.fp32_heads:
             with torch.autocast(device_type=features.device.type, enabled=False):
-                return self.head.get_actions(features.float(), is_deterministic, return_log_prob=return_log_prob)
-        return self.head.get_actions(features, is_deterministic, return_log_prob=return_log_prob)
+                return self.head.get_actions(features.float(), is_deterministic, return_log_prob=return_log_prob, noise_scale=noise_scale)
+        return self.head.get_actions(features, is_deterministic, return_log_prob=return_log_prob, noise_scale=noise_scale)
 
     def forward_eval(self, observations):
         features = self.backbone(observations)

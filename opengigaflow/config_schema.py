@@ -469,6 +469,9 @@ class FastDSACCriticBackbone(Enum):
 @dataclass
 class FastDSACConfig:
     action_distribution: FastDSACActionDistribution = FastDSACActionDistribution.gaussian
+    rollout_noise_scale_min: float | None = None
+    rollout_noise_scale_max: float = 1.0
+    rollout_noise_schedule: str = "geometric"
     critic_clip_actions: bool = False
     enabled: bool = False
     actor_hidden_dim: int = _constrained_field(POSITIVE_INT_CONSTRAINT, default=512)
@@ -859,7 +862,11 @@ def validate_opengigaflow_config(config, context) -> None:
                 _raise_config_error(context, f"fastdsac.{alias}", f"conflicts with fastdsac.{legacy}")
         if fastdsac["target_tau"] == 0:
             _raise_config_error(context, "fastdsac.target_tau", "must be positive")
-        from opengigaflow.fast_dsac import validate_prescreen_settings
+        from opengigaflow.fast_dsac import validate_prescreen_settings, validate_rollout_noise_settings
+        try:
+            validate_rollout_noise_settings(fastdsac)
+        except ValueError as error:
+            _raise_config_error(context, "fastdsac.rollout_noise", str(error))
         try:
             validate_prescreen_settings(fastdsac)
         except ValueError as error:

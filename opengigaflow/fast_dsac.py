@@ -28,6 +28,21 @@ PRESCREEN_LEAK_SCORE = 2e5
 PRESCREEN_VISITED_CUTOFF = PRESCREEN_UNVISITED_SCORE * 0.5
 
 
+def validate_rollout_noise_settings(config):
+    minimum = config.get("rollout_noise_scale_min")
+    maximum = config.get("rollout_noise_scale_max", 1.0)
+    schedule = config.get("rollout_noise_schedule", "geometric")
+    if not math.isfinite(maximum) or maximum <= 0:
+        raise ValueError("rollout_noise_scale_max must be finite and positive")
+    if schedule not in ("linear", "geometric"):
+        raise ValueError("rollout_noise_schedule must be linear or geometric")
+    if minimum is not None:
+        if not math.isfinite(minimum) or not 0 <= minimum <= maximum:
+            raise ValueError("rollout_noise_scale_min must be finite and in [0, rollout_noise_scale_max]")
+        if schedule == "geometric" and minimum == 0:
+            raise ValueError("geometric rollout noise requires rollout_noise_scale_min > 0; use linear for zero")
+
+
 def validate_prescreen_settings(config):
     for suffix, lower, upper, exclusive in (
         ("oversample_factor", 1.0, math.inf, False),
@@ -54,11 +69,11 @@ def validate_prescreen_settings(config):
 
 class GaussDistribution:
 
-    def __init__(self, mean, std, device):
+    def __init__(self, mean, std, device, *, validate_args=None):
         self.mean = mean
         self.std = std
         self.gauss_distribution = Independent(
-            base_distribution=Normal(self.mean, self.std), reinterpreted_batch_ndims=1
+            base_distribution=Normal(self.mean, self.std, validate_args=validate_args), reinterpreted_batch_ndims=1
         )
         self.device = device
 
@@ -365,10 +380,20 @@ class Actor(nn.Module):
         sampled = dist.rsample()
         return (*sampled, dist) if return_distribution else sampled
 
-    def get_actions(self, obs, is_deterministic=False, *, return_log_prob=True):
+    def get_actions(self, obs, is_deterministic=False, *, return_log_prob=True, noise_scale: torch.Tensor | None = None):
         mu, std = self.distribution_parameters(obs)
         if is_deterministic:
             return (mu.tanh() if self.squashed else mu), None
+        if noise_scale is not None:
+            std = std * noise_scale
+            if not return_log_prob:
+                return self.distribution_cls(mu, std, self.device, validate_args=False).rsample(return_log_prob=False)
+            # A zero-scale row is a point mass with log probability zero.
+            zero_scale = noise_scale == 0
+            safe_std = torch.where(zero_scale, torch.ones_like(std), std)
+            actions, log_prob = self.distribution_cls(mu, safe_std, self.device).rsample()
+            actions = torch.where(zero_scale, mu.tanh() if self.squashed else mu, actions)
+            return actions, torch.where(zero_scale.squeeze(-1), 0.0, log_prob)
         return self.distribution_cls(mu, std, self.device).rsample(return_log_prob=return_log_prob)
 
 
@@ -380,6 +405,7 @@ class FastDSACActor(Protocol):
 
     def get_actions(
         self, observations: torch.Tensor, is_deterministic: bool = False, *, return_log_prob: bool = True,
+        noise_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]: ...
 
     def parameters(self): ...
@@ -454,6 +480,9 @@ class BaseArgs:
     initial_alpha: float = 1e-4
     auto_alpha: bool = True
     action_distribution: str = "gaussian"
+    rollout_noise_scale_min: float | None = None
+    rollout_noise_scale_max: float = 1.0
+    rollout_noise_schedule: str = "geometric"
     critic_clip_actions: bool = False
     two_scale_critic_enabled: bool = False
     two_scale_event_threshold: float = 0.25
@@ -541,6 +570,7 @@ class BaseArgs:
         return initial + fraction * (self.target_entropy_end - initial)
 
     def __post_init__(self):
+        validate_rollout_noise_settings(vars(self))
         validate_prescreen_settings(vars(self))
         for name in ("two_scale_event_threshold", "two_scale_dense_bias", "two_scale_dense_loss_weight"):
             value = getattr(self, name)

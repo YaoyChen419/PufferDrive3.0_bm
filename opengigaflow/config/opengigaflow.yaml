@@ -407,6 +407,9 @@ eval:
 fastdsac:
   enabled: false
   action_distribution: tanh_mean_gaussian
+  rollout_noise_scale_min: null
+  rollout_noise_scale_max: 1.0
+  rollout_noise_schedule: geometric
   critic_clip_actions: true
   actor_hidden_dim: 512
   critic_hidden_dim: 1024

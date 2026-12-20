@@ -1412,10 +1412,27 @@ def bind_process_to_gpu_numa_node(device_index, local_devices=None):
     return bool(share_cpus)
 
 
+def build_fastdsac_rollout_noise(num_agents, num_envs, args, device):
+    minimum = args.rollout_noise_scale_min
+    if minimum is None:
+        return None
+    maximum = args.rollout_noise_scale_max
+    if num_envs <= 0 or num_agents % num_envs:
+        raise ValueError("FastDSAC rollout noise requires equal agent slots per vector environment")
+    if num_envs == 1 or minimum == maximum:
+        scales = torch.full((num_envs,), minimum, device=device, dtype=torch.float32)
+    elif args.rollout_noise_schedule == "linear":
+        scales = torch.linspace(minimum, maximum, num_envs, device=device, dtype=torch.float32)
+    else:
+        scales = torch.logspace(math.log10(minimum), math.log10(maximum), num_envs, device=device, dtype=torch.float32)
+    return scales.repeat_interleave(num_agents // num_envs).unsqueeze(1)
+
+
 class FastDSACCollector:
     def __init__(self, vecenv, device, *, track_steps=False):
         self.vecenv = vecenv
         self.device = torch.device(device)
+        self.rollout_noise = None
         self.action_space = vecenv.single_action_space
         if len(self.action_space.shape) != 1 or not np.issubdtype(self.action_space.dtype, np.floating):
             raise opengigaflow.APIUsageError("FastDSAC requires a continuous action space")
@@ -1494,7 +1511,14 @@ def send_fastdsac_actions(collector, learner, observations):
     with torch.no_grad(), torch.amp.autocast(
         device_type=learner.amp_device_type, dtype=learner.amp_dtype, enabled=learner.amp_enabled
     ):
-        actions, _ = learner.policy(learner.normalize_obs(observations), return_log_prob=False)
+        normalized = learner.normalize_obs(observations)
+        if collector.rollout_noise is None:
+            actions, _ = learner.policy(normalized, return_log_prob=False)
+        else:
+            # Serial and Multiprocessing recv return contiguous global agent slots.
+            first_agent = int(collector.agent_ids[0])
+            batch_noise = collector.rollout_noise[first_agent:first_agent + collector.agent_ids.size]
+            actions, _ = learner.policy(normalized, return_log_prob=False, noise_scale=batch_noise)
     collector.send(actions)
 
 
@@ -2051,9 +2075,12 @@ def resolve_fastdsac_settings(config, defaults):
         if config[alias] is not None:
             per[field] = config[alias]
 
-    from opengigaflow.fast_dsac import validate_prescreen_settings
+    from opengigaflow.fast_dsac import validate_prescreen_settings, validate_rollout_noise_settings
     validate_prescreen_settings(config)
+    validate_rollout_noise_settings(config)
     settings = {}
+    for field in ("rollout_noise_scale_min", "rollout_noise_scale_max", "rollout_noise_schedule"):
+        settings[field] = config.get(field, getattr(defaults, field))
     for field in (
         "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",
         "actor_update_interval", "alpha_update_interval", "target_update_interval",
@@ -2276,6 +2303,10 @@ def train_fastdsac(args, logger=None):
         if num_steps > learner_args.buffer_size:
             raise opengigaflow.APIUsageError("fastdsac.num_steps must not exceed the replay buffer size")
         collector = FastDSACCollector(vecenv, device, track_steps=num_steps > 1 or learner_args.replay_compact_next_obs)
+        if learner_args.rollout_noise_scale_min is not None:
+            # BaseArgs.num_envs counts agent slots; each Drive worker owns a contiguous block.
+            vector_env_count = vecenv.num_agents // vecenv.driver_env.num_agents
+            collector.rollout_noise = build_fastdsac_rollout_noise(vecenv.num_agents, vector_env_count, learner_args, device)
         n_obs = vecenv.single_observation_space.shape[0]
         n_act = vecenv.single_action_space.shape[0]
         observation_dtype = getattr(torch, train_config["rollout_dtype"])
