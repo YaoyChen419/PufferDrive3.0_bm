@@ -38,6 +38,10 @@ def test_policy_flops_count_every_slot_and_skip_observation_gradients():
         traffic_control_features=4,
         num_reward_coefs=0,
         goal_dim=0,
+        single_observation_space=SimpleNamespace(shape=(
+            EGO_FEATURES + LANE_SLOTS * LANE_FEATURES + PARTNER_SLOTS * PARTNER_FEATURES
+            + ocean_torch.binding.OBS_VALID_COUNT_FEATURES,
+        )),
     )
     policy = ocean_torch.Drive(
         env,

@@ -4,6 +4,7 @@ import math
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
 
@@ -349,7 +350,7 @@ class Actor(nn.Module):
         return mu, std
 
     def forward(
-        self, obs: torch.Tensor, is_deterministic=False, clip=None, *, saturation=None
+        self, obs: torch.Tensor, is_deterministic=False, clip=None, *, saturation=None, return_distribution=False
     ) -> torch.Tensor:
         mu, std = self.distribution_parameters(obs, saturation=saturation)
         dist = self.distribution_cls(mu, std, self.device)
@@ -360,7 +361,8 @@ class Actor(nn.Module):
         if is_deterministic:
             latent_log_prob = dist.gauss_distribution.log_prob(mu)
             return dist.squash(mu, latent_log_prob) if self.squashed else (mu, latent_log_prob)
-        return dist.rsample()
+        sampled = dist.rsample()
+        return (*sampled, dist) if return_distribution else sampled
 
     def get_actions(self, obs, is_deterministic=False, *, return_log_prob=True):
         mu, std = self.distribution_parameters(obs)
@@ -503,6 +505,9 @@ class BaseArgs:
     critic_td_filter_keep_events: bool = True
     critic_td_filter_event_reward_threshold: float = 0.05
 
+    demo_bc_weight: float = 0.0
+    demo_bc_q_filter: bool = True
+    demo_bc_loss_type: str = "mse"
     replay_prescreen_enabled: bool = False
     replay_prescreen_oversample_factor: float = 2.0
     replay_prescreen_leak_fraction: float = 0.05
@@ -1366,6 +1371,149 @@ class FastDSACReplay(SimpleReplayBuffer):
         return batch
 
 
+class DemoReplayBuffer:
+    """Immutable demonstrations stored on the CPU or learner GPU."""
+
+    def __init__(self, path, *, n_obs, n_act, dt, n_steps, gamma, device,
+                 action_distribution, max_transitions=None, reward_transform=None,
+                 two_scale_critic_enabled=False, two_scale_event_threshold=0.25, storage_device="auto"):
+        path = Path(path)
+        files = sorted(file for file in path.glob("*.pt") if file.is_file()) if path.is_dir() else [path]
+        if not files:
+            raise ValueError(f"Demo replay contains no .pt files: {path}")
+        self.device = device
+        shards = []
+        trajectories = transitions = 0
+        for file in files:
+            data = torch.load(file, map_location="cpu", weights_only=True)
+            meta = data["metadata"]
+            if not math.isclose(meta["dt_seconds"], dt, abs_tol=1e-6):
+                raise ValueError(f"Demo replay dt mismatch: {file}")
+            obs, actions, successor = data["observations"], data["actions"], data["next"]
+            count = len(obs)
+            if obs.shape != (count, n_obs) or successor["observations"].shape != obs.shape:
+                raise ValueError(f"Demo replay obs_dim mismatch: {file}")
+            if actions.shape != (count, n_act):
+                raise ValueError(f"Demo replay action_dim mismatch: {file}")
+            if not all(torch.isfinite(tensor).all() for tensor in
+                       (obs, actions, successor["observations"], successor["rewards"])):
+                raise ValueError(f"Demo replay has nonfinite data: {file}")
+            if (meta.get("action_distribution", action_distribution) != action_distribution
+                    or action_distribution not in ("gaussian", "tanh_mean_gaussian", "tanh_gaussian")
+                    or (actions.abs() > 1).any()):
+                raise ValueError(f"Demo replay incompatible action_distribution: {file}")
+            if action_distribution == "tanh_gaussian" and (actions.abs() >= 1).any():
+                raise ValueError(f"Demo replay tanh_gaussian requires actions strictly within (-1, 1): {file}")
+            if count == 0:
+                raise ValueError(f"Empty demo replay shard: {file}")
+            if any(data[key].shape != (count,) for key in ("episode_id", "step_ids")) or any(
+                successor[key].shape != (count,) for key in ("rewards", "dones", "truncations")
+            ):
+                raise ValueError(f"Demo replay invalid transition fields: {file}")
+            if any(((successor[key] != 0) & (successor[key] != 1)).any() for key in ("dones", "truncations")):
+                raise ValueError(f"Demo replay invalid terminal flags: {file}")
+            if max_transitions is not None:
+                count = min(count, max_transitions - transitions)
+            index = torch.arange(count)
+            episode, steps = data["episode_id"], data["step_ids"]
+            done, trunc = successor["dones"].bool(), successor["truncations"].bool()
+            end = index.clone()
+            reward = torch.zeros(count)
+            event_reward = torch.zeros_like(reward)
+            valid = torch.ones(count, dtype=torch.bool)
+            for offset in range(n_steps):
+                candidate = (index + offset).clamp_max(count - 1)
+                if offset:
+                    valid &= (index + offset < count) & ~done[end] & ~trunc[end]
+                    valid &= (episode[candidate] == episode[index]) & (steps[candidate] == steps[index] + offset)
+                end = torch.where(valid, candidate, end)
+                raw = successor["rewards"][candidate]
+                transformed = reward_transform(raw) if reward_transform else raw
+                discounted = transformed.masked_fill(~valid, 0) * gamma ** offset
+                reward += discounted
+                if two_scale_critic_enabled:
+                    event_reward += discounted * ((raw.abs() >= two_scale_event_threshold) | done[candidate])
+            next_data = {
+                "observations": successor["observations"][end].float(),
+                "rewards": reward, "dones": done[end].long(), "truncations": trunc[end].long(),
+            }
+            if n_steps > 1:
+                next_data["effective_n_steps"] = end - index + 1
+            if two_scale_critic_enabled:
+                next_data.update(rewards_ev=event_reward, rewards_dn=reward-event_reward)
+            shards.append(TensorDict({
+                "observations": obs[:count].float(), "actions": actions[:count].float(),
+                "next": next_data, "is_demo": torch.ones(count, dtype=torch.bool),
+            }, batch_size=[count]))
+            transitions += count
+            trajectories += episode[:count].unique().numel()
+            if transitions == max_transitions:
+                break
+        self.data = torch.cat(shards)
+        learner_device = torch.device(device)
+        if storage_device not in ("auto", "cpu", "cuda"):
+            raise ValueError("Invalid demo storage_device")
+        if storage_device == "cuda" and learner_device.type != "cuda":
+            raise ValueError("CUDA demo storage requires a CUDA learner")
+        data_bytes = sum(t.numel() * t.element_size() for t in self.data.values(True, True))
+        if storage_device == "cuda" or (storage_device == "auto" and learner_device.type == "cuda"
+                and data_bytes < 4 * 1024**3 and data_bytes < torch.cuda.mem_get_info(learner_device)[0]):
+            self.data = self.data.to(learner_device)
+        self.storage_device = self.data["observations"].device
+        self.pin_samples = self.storage_device.type == "cpu" and learner_device.type == "cuda"
+        print(f"Demo replay: files={len(shards)}, trajectories={trajectories}, "
+              f"transitions={transitions}, driving_hours={transitions * dt / 3600:.6f}")
+
+    def sample(self, batch_size):
+        batch = self.data[torch.randint(len(self.data), (batch_size,), device=self.storage_device)]
+        if self.pin_samples:
+            batch = batch.pin_memory()
+        return batch.to(self.device, non_blocking=self.pin_samples)
+
+
+def current_demo_ratio(config, agent_steps):
+    if config["demo_ratio_end"] is None:
+        return config["demo_ratio"]
+    progress = min(agent_steps / config["demo_ratio_anneal_steps"], 1.0)
+    return config["demo_ratio"] + progress * (config["demo_ratio_end"] - config["demo_ratio"])
+
+
+def sample_mixed_replay(replay, demo, batch_size, ratio, beta=None):
+    demo_count = round(batch_size * ratio)
+    online_count = batch_size - demo_count
+    batches = []
+    if online_count:
+        online = replay.sample(online_count) if beta is None else replay.sample(online_count, beta)
+        online["is_demo"] = torch.zeros(online_count, dtype=torch.bool, device=online["actions"].device)
+        batches.append(online)
+    if demo_count:
+        offline = demo.sample(demo_count)
+        if beta is not None:
+            offline["per_weights"] = torch.ones(demo_count, device=offline["actions"].device)
+            offline["per_indices"] = torch.full((demo_count,), -1, dtype=torch.long, device=offline["actions"].device)
+        batches.append(offline)
+    return torch.cat(batches)
+
+
+def update_mixed_priorities(replay, batch, td_errors):
+    online = ~batch["is_demo"]
+    if online.any():
+        replay.update_priorities(batch[online], td_errors[online])
+
+
+def demo_bc_loss(actor, observations, actions, demo_mask, gate, loss_type, distribution=None):
+    if loss_type == "mse":
+        mode = distribution.mode() if distribution is not None else actor.get_actions(observations, is_deterministic=True)[0]
+        terms = (mode - actions).square().mean(-1)
+    else:
+        safe_actions = torch.where(demo_mask[:, None], actions, 0.0)
+        if distribution is None:
+            distribution, _ = actor.forward_eval(observations)
+            terms = -distribution.log_prob(safe_actions).sum(-1)
+        else:
+            terms = -distribution.log_prob(safe_actions)
+    return terms.masked_fill(~(gate & demo_mask), 0).sum() / demo_mask.sum().clamp_min(1)
+
 class CachedTDFastDSACReplay(FastDSACReplay):
     _checkpoint_fields = (*FastDSACReplay._checkpoint_fields, "cached_z", "is_event", "ema_max_z", "utd_scale")
 
@@ -2158,7 +2306,12 @@ def build_fastdsac(
                 if envs.asymmetric_obs
                 else data["observations"]
             )
-            if log_actor:
+            bc_enabled = update_actor and "is_demo" in data and args.demo_bc_weight > 0
+            if bc_enabled:
+                new_actions, new_log_prob, distribution = actor(
+                    data["observations"], saturation=saturation, return_distribution=True
+                )
+            elif log_actor:
                 new_actions, new_log_prob = actor(data["observations"], saturation=saturation)
             elif update_actor:
                 new_actions, new_log_prob = actor(data["observations"])
@@ -2177,6 +2330,33 @@ def build_fastdsac(
                 else:
                     qf_value = (qf1_value + qf2_value) / 2.0
                 actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
+                demo_metrics = {}
+                if "is_demo" in data and (log_actor or bc_enabled):
+                    demo_mask = data["is_demo"]
+                    gate = demo_mask
+                    if log_actor or args.demo_bc_q_filter:
+                        with torch.no_grad():
+                            (demo_q1, _), (demo_q2, _) = policy_q(critic_observations, data["actions"])
+                            demo_q = torch.minimum(demo_q1, demo_q2) if args.use_cdq else (demo_q1 + demo_q2) / 2
+                            if args.demo_bc_q_filter:
+                                gate = demo_mask & (demo_q > qf_value)
+                    if log_actor:
+                        demo_count = demo_mask.sum().clamp_min(1)
+                        demo_metrics = {
+                            "demo/ratio": demo_mask.float().mean(),
+                            "demo/q_mean": demo_q.masked_fill(~demo_mask, 0).sum() / demo_count,
+                            "online/q_mean": demo_q.masked_fill(demo_mask, 0).sum() / (~demo_mask).sum().clamp_min(1),
+                            "demo/q_filter_rate": gate.sum() / demo_count,
+                            "demo/bc_loss": torch.zeros((), device=device),
+                        }
+                    if bc_enabled:
+                        bc_loss = demo_bc_loss(
+                            actor, data["observations"], data["actions"], demo_mask, gate,
+                            args.demo_bc_loss_type, distribution,
+                        )
+                        actor_loss = actor_loss + args.demo_bc_weight * bc_loss
+                        if log_actor:
+                            demo_metrics["demo/bc_loss"] = bc_loss.detach()
             if update_alpha:
                 alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy_tensor).mean()
             total_loss = actor_loss + alpha_loss if update_actor and update_alpha else (
@@ -2218,7 +2398,7 @@ def build_fastdsac(
                 scaler.step(actor_optimizer)
             else:
                 actor_optimizer.step()
-            metrics.update(actor_grad_norm=actor_grad_norm.detach(), actor_loss=actor_loss.detach())
+            metrics.update(actor_grad_norm=actor_grad_norm.detach(), actor_loss=actor_loss.detach(), **demo_metrics)
         if update_alpha:
             if use_scaler:
                 scaler.unscale_(alpha_optimizer)
@@ -2328,6 +2508,8 @@ def build_fastdsac(
         meanstd["mean_std1"] = critic_logs["mean_std1"].clone()
         meanstd["mean_std2"] = critic_logs["mean_std2"].clone()
         logs_dict.update(critic_logs)
+        if "is_demo" in data:
+            logs_dict["demo/ratio"] = data["is_demo"].float().mean()
         if priority_feedback is not None:
             priority_feedback(data, per_td_errors)
         if args.target_entropy_end is not None:
@@ -2371,13 +2553,28 @@ def build_fastdsac(
             soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 
+    warm_start_schedulers = False
+
+    def align_schedulers(completed_rounds):
+        nonlocal warm_start_schedulers
+        warm_start_schedulers = True
+        for scheduler in (actor_scheduler, q_scheduler, alpha_scheduler):
+            epoch = min(completed_rounds, scheduler.T_max)
+            cosine = (1 + math.cos(math.pi * epoch / scheduler.T_max)) / 2
+            # Preserve optimizer LR tensor identity for CUDA graph capture.
+            for group, base_lr in zip(scheduler.optimizer.param_groups, scheduler.base_lrs):
+                group["lr"].copy_(scheduler.eta_min + (base_lr - scheduler.eta_min) * cosine)
+            scheduler.last_epoch = epoch
+            scheduler._step_count = epoch + 1
+            scheduler._last_lr = [group["lr"].clone() for group in scheduler.optimizer.param_groups]
+
     def step_schedulers(*, critic=True, actor=True, alpha=True):
-        if actor:
-            actor_scheduler.step()
-        if critic:
-            q_scheduler.step()
-        if alpha and args.auto_alpha:
-            alpha_scheduler.step()
+        for scheduler, enabled in (
+            (actor_scheduler, actor), (q_scheduler, critic),
+            (alpha_scheduler, alpha and args.auto_alpha),
+        ):
+            if enabled and (not warm_start_schedulers or scheduler.last_epoch < scheduler.T_max):
+                scheduler.step()
 
     return SimpleNamespace(
         args=args,
@@ -2411,5 +2608,6 @@ def build_fastdsac(
         update_stats=update_stats if args.reward_normalization else None,
         update=update,
         update_schedule=update_schedule,
+        align_schedulers=align_schedulers,
         step_schedulers=step_schedulers,
     )

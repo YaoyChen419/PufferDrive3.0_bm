@@ -265,6 +265,14 @@ policy:
   continuous_std_min: null
   continuous_std_max: null
 train:
+  bc_anchor:
+    enabled: false
+    checkpoint_path: null
+    kl_coef: 0.1
+    kl_coef_end: null
+    kl_coef_anneal_steps: null
+    kl_direction: forward
+    reset_reward_conditioning: true
   seed: 42
   # Filename of the final model copy written into train.data_dir when training ends.
   final_model_name: final_model.pt
@@ -406,12 +414,12 @@ fastdsac:
   # Optional Drive Critic feature-action alignment projections (Linear -> LayerNorm -> GELU); 0 or null keeps raw dims.
   critic_obs_embed_dim: 512
   critic_action_embed_dim: 128
-  replay_compact_next_obs: false
-  critic_head_layer_norm: false
-  two_scale_critic_enabled: false
+  replay_compact_next_obs: true
+  critic_head_layer_norm: true
+  two_scale_critic_enabled: true
   two_scale_event_threshold: 0.25
   two_scale_dense_bias: 0.001
-  two_scale_dense_loss_weight: 1.0
+  two_scale_dense_loss_weight: 6.0
   compact_heads: false  # true uses 1-layer Actor/Critic heads instead of 3-layer heads on top of DriveBackbone
   backbone_layer_norm: true
   checkpoint_format: weights
@@ -438,22 +446,22 @@ fastdsac:
   utd: 2.0
   num_updates: null
   learning_starts: 16
-  actor_update_interval: null
-  alpha_update_interval: null
+  actor_update_interval: 2
+  alpha_update_interval: 2
   target_update_interval: null
-  target_tau: 0.005
-  actor_lr: 0.0002
-  critic_lr: 0.0003
-  alpha_lr: 0.0005
+  target_tau: 0.008
+  actor_lr: 0.0003
+  critic_lr: 0.0004
+  alpha_lr: 0.0002
   actor_lr_end: 0.00005
   critic_lr_end: 0.0001
   alpha_lr_end: null
   bias: null
   sigma_ema_decay: null
-  reward_scale: 5.0
+  reward_scale: 3.5
   initial_alpha: 0.001
-  target_entropy: -2.2
-  target_entropy_end: -3.2
+  target_entropy: -1.8
+  target_entropy_end: null
   target_entropy_anneal_steps: null
   target_entropy_anneal_start_frac: 0.75
   n_step: null
@@ -486,16 +494,27 @@ fastdsac:
   log_std_init_by_action: null
   use_per: null
   auto_alpha: true
+  demo_replay:
+    enabled: false
+    path: null  # Single .pt file or directory of .pt shards.
+    demo_ratio: 0.5  # Initial fraction of each update drawn from demonstrations.
+    demo_ratio_end: null  # Optional final fraction, including 0 for pure online sampling.
+    demo_ratio_anneal_steps: null  # Linear schedule in collected agent-steps.
+    bc_weight: 0.0  # Positive values enable actor behavioral cloning.
+    bc_q_filter: true  # Apply BC only when the demonstration has higher Q.
+    bc_loss_type: mse  # mse or nll.
+    max_transitions: null  # Optional cap across all loaded shards.
+    storage_device: auto  # auto, cpu or cuda.
   per:
     enabled: false
     alpha: 0.4
     beta0: 0.4
     epsilon: 1.0e-6
   # Critic-only prioritized learning on uniform replay batches (zero sampling overhead).
-  critic_pal_enabled: false
-  critic_pal_alpha: 0.5
+  critic_pal_enabled: true
+  critic_pal_alpha: 0.25
   critic_pal_min_td: 1.0
-  critic_pal_max_weight: 5.0
+  critic_pal_max_weight: 3.0
   replay_prescreen_enabled: false
   replay_prescreen_oversample_factor: 2.0
   replay_prescreen_leak_fraction: 0.05
@@ -505,7 +524,7 @@ fastdsac:
   replay_prescreen_ema_beta: 0.25
   replay_prescreen_threshold_scale: 0.05
   replay_prescreen_min_utd_scale: 0.25
-  critic_td_filter_enabled: true
+  critic_td_filter_enabled: false
   critic_td_filter_drop_fraction: 0.5
   critic_td_filter_leak_fraction: 0.05
   critic_td_filter_keep_events: true

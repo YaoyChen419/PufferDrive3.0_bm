@@ -363,6 +363,15 @@ class PPOTrainer(TrainingDashboard):
         self.minibatch_size = min(minibatch_size, max_minibatch_size)
         self.accumulate_minibatches = max(1, minibatch_size // max_minibatch_size)
 
+        self.bc_anchor = None
+        if config.get("bc_anchor", {}).get("enabled", False):
+            from opengigaflow.bc_anchor import DriveDiscreteBCAnchor
+
+            if unwrapped_policy.is_continuous:
+                raise ValueError("BC anchor requires discrete PPO")
+            self.bc_anchor = DriveDiscreteBCAnchor.load(
+                config["bc_anchor"]["checkpoint_path"], unwrapped_policy, obs_space.shape[0], device
+            )
         self.uncompiled_policy = unwrapped_policy
         self.policy = policy
         if config["compile"]:
@@ -669,7 +678,24 @@ class PPOTrainer(TrainingDashboard):
         ent_coef = self._current_ent_coef()
         loss = pg_loss + config["vf_coef"] * v_loss - ent_coef * entropy_loss
 
+        anchor_metrics = {}
+        if getattr(self, "bc_anchor", None) is not None:
+            from opengigaflow.bc_anchor import anchor_kl, kl_coefficient, reset_conditioning
+
+            anchor_config = config["bc_anchor"]
+            anchor_obs = mb_obs.reshape(-1, mb_obs.shape[-1])
+            if anchor_config["reset_reward_conditioning"]:
+                anchor_obs = reset_conditioning(anchor_obs, self.bc_anchor.conditioning_slice)
+            with torch.no_grad():
+                anchor_logits = self.bc_anchor.get_action_logits(anchor_obs)
+            kl_loss, anchor_entropy = anchor_kl(logits.reshape_as(anchor_logits), anchor_logits, anchor_config["kl_direction"])
+            coef = kl_coefficient(anchor_config, _global_agent_steps(self))
+            weighted = coef * kl_loss
+            loss = loss + weighted
+            anchor_metrics = dict(bc_kl_loss=kl_loss.detach(), bc_kl_weighted=weighted.detach(),
+                                  bc_anchor_entropy=anchor_entropy, bc_kl_coef=coef)
         return loss, {
+            **anchor_metrics,
             "policy_loss": pg_loss.detach(),
             "value_loss": v_loss.detach(),
             "entropy": entropy_loss.detach(),
@@ -1588,7 +1614,8 @@ class FastDSACMonitor(TrainingDashboard):
         logs = {
             "SPS": self.sps,
             **{f"environment/{key}": value for key, value in self.stats.items() if key not in UNCHARTED_WINDOW_SUM_METRICS},
-            **{f"losses/fastdsac/{key}": value for key, value in self.losses.items()},
+            **{f"losses/fastdsac/{key}": value for key, value in self.losses.items() if not key.startswith(("demo/", "online/"))},
+            **{key: value for key, value in self.losses.items() if key.startswith(("demo/", "online/"))},
             **{f"learning_rate/{name}": optimizer.param_groups[0]["lr"] for name, optimizer in self.optimizers.items()},
             "fastdsac/collection_round": collection_round,
             "fastdsac/valid_transitions": int(stats["valid_transitions"]),
@@ -1718,12 +1745,19 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
     return model_path
 
 
-def load_fastdsac_weights(learner, model):
+def load_fastdsac_weights(learner, model, *, warm_start_num_agents=None):
     opengigaflow.pytorch.load_policy_weights(learner.actor, model["actor"])
     opengigaflow.pytorch.load_policy_weights(learner.qnet, model["critic"])
     opengigaflow.pytorch.load_policy_weights(learner.qnet_target, model["target_critic"])
     with torch.no_grad():
         learner.log_alpha.copy_(model["log_alpha"])
+
+    warm_start_agent_steps = 0
+    if warm_start_num_agents is not None and os.environ.get("FASTDSAC_WARM_START_KEEP_STEPS", "").lower() in ("1", "true", "yes"):
+        warm_start_agent_steps = int(model.get("stats", {}).get("agent_steps", 0))
+        if warm_start_agent_steps > 0:
+            learner.align_schedulers(warm_start_agent_steps // warm_start_num_agents)
+    return warm_start_agent_steps
 
 
 def restore_fastdsac_checkpoint(state, learner, replay, args):
@@ -1800,7 +1834,7 @@ def restore_fastdsac_checkpoint(state, learner, replay, args):
     return state["collection_round"], stats
 
 
-def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_round, stats):
+def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_round, stats, demo=None):
     args = learner.args
     if learner.asymmetric_obs or learner.update_stats is not None:
         raise opengigaflow.APIUsageError(
@@ -1811,6 +1845,11 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
     groups = num_agents // collector.vecenv.agents_per_batch
     per = config["fastdsac"]["per"]
     priority_feedback = replay.update_priorities if per["enabled"] else None
+    if demo is not None:
+        from opengigaflow.fast_dsac import current_demo_ratio, sample_mixed_replay, update_mixed_priorities
+        if per["enabled"]:
+            def priority_feedback(batch, errors):
+                update_mixed_priorities(replay, batch, errors)
     if start_round == stop_round:
         return
 
@@ -1908,7 +1947,13 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                     actor_observations = None
                     td_feedback = None
                     prescreen_diag = {}
-                    if args.replay_prescreen_enabled:
+                    if demo is not None:
+                        ratio = current_demo_ratio(config["fastdsac"]["demo_replay"], stats["agent_steps"])
+                        batch = sample_mixed_replay(
+                            replay, demo, args.batch_size, ratio,
+                            stats["per_beta"] if per["enabled"] else None,
+                        )
+                    elif args.replay_prescreen_enabled:
                         batch, coordinates, actor_observations, prescreen_diag = replay.sample_prescreened(
                             args.batch_size, need_actor_batch=schedule[0] or schedule[1],
                             log_diagnostics=should_log and update_index == updates - 1,
@@ -1943,6 +1988,10 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                             flops_per_transition += monitor.actor_flops_per_transition
                         monitor.update_flops += batch_count * flops_per_transition
                 if logs is not None:
+                    if demo is not None:
+                        for name, value in stats["losses"].items():
+                            if name.startswith(("demo/", "online/")) and name not in logs:
+                                logs[name] = value
                     stats["losses"] = logs
                     profile("train_misc", global_step)
                 if updates:
@@ -2064,7 +2113,7 @@ def resolve_fastdsac_settings(config, defaults):
 def train_fastdsac(args, logger=None):
     from dataclasses import asdict, replace
 
-    from opengigaflow.fast_dsac import BaseArgs, FastDSACReplay, CachedTDFastDSACReplay, PrioritizedFastDSACReplay, resolve_weight_decay
+    from opengigaflow.fast_dsac import BaseArgs, FastDSACReplay, CachedTDFastDSACReplay, PrioritizedFastDSACReplay, DemoReplayBuffer, resolve_weight_decay
 
     args = normalize_opengigaflow_config(args, "FastDSAC training")
     validate_opengigaflow_config(args, "FastDSAC training")
@@ -2141,7 +2190,7 @@ def train_fastdsac(args, logger=None):
                 current = None if current in (None, 0, 0.0) else current
                 saved_value = None if saved_value in (None, 0, 0.0) else saved_value
                 default_value = None if default_value in (None, 0, 0.0) else default_value
-            if current != saved_value and (current != default_value or f"fastdsac.{key}" in explicit):
+            if current != saved_value and (current != default_value or f"fastdsac.{key}" in explicit or any(name.startswith(f"fastdsac.{key}.") for name in explicit)):
                 raise opengigaflow.APIUsageError(f"FastDSAC resume requires the saved fastdsac.{key} setting")
             fastdsac_config[key] = saved_value
         saved_per = saved_config["per"]
@@ -2191,6 +2240,9 @@ def train_fastdsac(args, logger=None):
         learner_args = replace(
             defaults if saved_args is None else saved_args,
             **learner_settings,
+            demo_bc_weight=fastdsac_config["demo_replay"]["bc_weight"] if fastdsac_config["demo_replay"]["enabled"] else 0.0,
+            demo_bc_q_filter=fastdsac_config["demo_replay"]["bc_q_filter"],
+            demo_bc_loss_type=fastdsac_config["demo_replay"]["bc_loss_type"],
             snapshot_interval_steps=fastdsac_config["snapshot_interval_steps"],
             num_envs=vecenv.num_agents,
             total_rounds=total_rounds,
@@ -2257,10 +2309,10 @@ def train_fastdsac(args, logger=None):
         learner = drive_torch.build_fastdsac_drive(vecenv.driver_env, args["policy"], learner_args, device)
         warm_start_agent_steps = 0
         if weights is not None:
-            if os.environ.get("FASTDSAC_WARM_START_KEEP_STEPS", "").lower() in ("1", "true", "yes"):
-                warm_start_agent_steps = int(weights.get("stats", {}).get("agent_steps", 0))
             try:
-                load_fastdsac_weights(learner, weights)
+                warm_start_agent_steps = load_fastdsac_weights(
+                    learner, weights, warm_start_num_agents=vecenv.num_agents
+                )
             except RuntimeError as exc:
                 raise opengigaflow.APIUsageError(f"Incompatible FastDSAC weights {weights_path}: {exc}") from exc
             del weights
@@ -2269,6 +2321,7 @@ def train_fastdsac(args, logger=None):
                 f"actor_lr={learner.actor_optimizer.param_groups[0]['lr'].item():.8g}, "
                 f"critic_lr={learner.q_optimizer.param_groups[0]['lr'].item():.8g}, "
                 f"alpha_lr={learner.alpha_optimizer.param_groups[0]['lr'].item():.8g}, "
+                f"warm_start_agent_steps={warm_start_agent_steps:,}, "
                 f"target_agent_steps={target_agent_steps:,}. "
                 "Learning-rate and target-entropy annealing start after replay warmup."
             )
@@ -2280,6 +2333,21 @@ def train_fastdsac(args, logger=None):
             two_scale_event_threshold=learner_args.two_scale_event_threshold,
             reward_transform=normalize_training_rewards if train_config["normalize_rewards"] else None,
         )
+        demo = None
+        demo_config = fastdsac_config["demo_replay"]
+        if demo_config["enabled"]:
+            if learner_args.replay_prescreen_enabled:
+                raise ValueError("Demo replay cannot be combined with replay prescreen")
+            demo = DemoReplayBuffer(
+                demo_config["path"], n_obs=n_obs, n_act=n_act, dt=args["env"]["dt"],
+                n_steps=num_steps, gamma=gamma, device=device,
+                action_distribution=learner_args.action_distribution,
+                max_transitions=demo_config["max_transitions"],
+                storage_device=demo_config["storage_device"],
+                reward_transform=replay_options["reward_transform"],
+                two_scale_critic_enabled=learner_args.two_scale_critic_enabled,
+                two_scale_event_threshold=learner_args.two_scale_event_threshold,
+            )
         if learner_args.replay_prescreen_enabled:
             replay = CachedTDFastDSACReplay(*replay_args, prescreen_args=learner_args, **replay_options)
         elif per["enabled"]:
@@ -2373,7 +2441,8 @@ def train_fastdsac(args, logger=None):
         monitor.last_snapshot_bucket = last_snapshot_bucket
         monitor.best_score = best_score
         monitor.print_dashboard(clear=True)
-        run_fastdsac(collector, replay, learner, monitor, args, start_round, stop_round, stats)
+        demo_options = {"demo": demo} if demo is not None else {}
+        run_fastdsac(collector, replay, learner, monitor, args, start_round, stop_round, stats, **demo_options)
         stats["losses"] = {name: float(value) for name, value in stats["losses"].items()}
         print(f"FastDSAC: {stats}")
 

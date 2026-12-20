@@ -272,3 +272,255 @@ SwanLab 的 losses/fastdsac/ 下增加 q_ev_mean、q_ev_std、q_dn_mean、q_dn_s
 本地测试覆盖原始门槛和 done 分类、单步精确分解、3-step 折扣聚合、Replay 存储、两种 head 布局、LayerNorm、双路前向反向、Actor 总均值、小方差梯度系数、旧配置、Shared/Independent weights 热启动和 full 续跑，Cached TD/PER 优先级反馈，以及 Shared/Independent 两种 Critic 的 CUDA reduce-overhead 双路更新。
 
 最终运行全部 test_fastdsac*.py（原有 86 项，新增 19 项），结果为 105 passed，15 条依赖弃用警告，耗时 68.99 秒。实际使用 WSL 中已有的 PyTorch 2.13.0+cu130 环境和 pytest，CUDA 可用。新增测试使用真实 Critic 更新、保存与恢复接口；未进行长时间自动驾驶训练、CARLA 评估或 SPS 测量。
+
+---
+
+## FastDSAC 高并发自动驾驶调参演进与组件定型（Phase 1–7，论文参考）
+
+本节汇总单卡 RTX 4090 (24 GB)、`vec.num_envs=16`（16,384 并发 agent）、与 PPO 严格对齐的 `train.total_timesteps=1T` 公平调度下的系统化实验结论，供论文方法章节、消融实验表及附录超参表直接参考。
+
+### 1. 关键问题发现与演进路径（400M 同条件对照）
+
+在 1B → 10B 长跑验收中，早期基于自研预筛的冠军配置 `p4c` 在 `selfplay_fast` 全面领先 10B PPO（`129.52` vs `40.93 km/inf`，`score 0.0990` vs `0.0040`，`comfort 97.9%`），但在严格交规的 **CARLA Longest6 v1** 上 `DS` 从 1B 的 `25.90` 掉到 10B 的 `12.88`（`RC` 持平 `57.4%`，但 `IP` 从 `0.532 → 0.279`，`offroad 4.46/km`、`veh_col 2.72/km`、`red_light 1.09/km`）。
+
+定位到两大结构性根因：
+1. **非均匀 TD 预筛饿死平稳巡航步**：`lane_center_rate` 随优先采样强度单调下跌（无预筛 `52.9%` → `prescreen 2x 44.7%` → `3x 43.9%` → `3x+PAL 41.6%`，1B/10B 停在 `37.4–39.5%`），Critic 在平稳巡航区的精细斜率严重欠拟合；同时 `p4c` 的 `weight_decay=0.001 + actor_update_interval=1` 强耦合依赖高过采样，一旦放松预筛便直接塌缩进 `tanh` 饱和死区（`p5b`）。
+2. **多尺度奖励方差淹没**：单步稀疏事件（`1.0 ~ 3.5`）比稠密交规小奖励（`lane_center ~3e-4`、`lane_align ~1e-3`）大 3~4 个数量级，单头 DSAC 的 $1/(\sigma^2 + b)$ 方差归一化将小奖励淹没在事件方差中。
+
+基于上述诊断，Phase 5–7 通过 **“回归成熟纯均匀 PAL 基座 → 引入 TS-DSAC 双头解耦 → 曲线驱动耦合调参”** 实现了 400M 步全指标跃升：
+
+| 阶段 / 运行名 | 核心演进 | 400M `dist/inf` | `lane_center` | `ep_len` | `offroad` | `goal` | `score` | `avg_speed` | SPS / VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `p4c`（旧冠军） | `prescreen 3x + adaptive_utd + PAL + wd=1e-3, actint=1` | 182.6 m | 41.6% | ~90 | 22.4% | 0.043 | 0.00074 | — | 290k / 13.5G |
+| `p5c`（成熟基座） | 去掉预筛 → **纯均匀回放 + 温和 PAL** + `actint=2, wd=0.01` | 215.4 m | 55.8% | 153.3 | 18.5% | 0.041 | 0.00070 | 1.474 m/s | 257k / 12.8G |
+| `p6a`（TS-DSAC 默认） | `p5c` + **`TS-DSAC`**（`dnw=1.0, dense_bias=0.001`） | 204.1 m | 54.1% | 147.8 | 20.7% | 0.037 | 0.00040 | 1.458 m/s | 257k / 13.4G |
+| `p6c`（耦合版） | `p6a` + **`dnw=3.0`** + **`te=-1.8, alpha_lr=2e-4`** | 279.6 m（峰 308.1 m） | **62.1%（峰 63.5%）** | 179.2（峰 206.1） | 16.7% | 0.054 | 0.00120 | 1.646 m/s | 250–270k / 12.9G |
+| **`p7c`（定型冠军）** | `p6c` + **`actor_lr=3e-4, critic_lr=4e-4, tau=0.008`** | **317.1 m** | **60.9%** | **180.6** | **15.7%** | **0.061** | **0.0020** | **1.859 m/s** | 245–266k / 12.9G |
+
+> 注：`p7c` 在 400M 步的 `offroad (15.7%)`、`lane_center (60.9%)`、`ep_len (180.6)` 已全面超过 `p4c` 跑 10B 步的水平（`17.3% / 39.5% / 138.4`），`q_dn_std` 收敛至 `0.203`（事件头 `0.516` 的 `1/2.5`），`q_dn_mean = +0.085` 率先转正，`critic_grad_norm = 0.472`、`comfort_violation = 0.000`。
+
+### 2. 各组件使用情况与实验定论（保留 vs 淘汰）
+
+#### 已验证有效并保留的组件
+- **双头方差解耦 Critic（`TS-DSAC`）**：`two_scale_critic_enabled=true, threshold=0.25, dense_bias=0.001, dense_loss_weight=3.0`。零 SPS 损耗（`257k`），零额外 Replay 显存；因 Dense 路 `mean_std_dn^2` 比 Event 路小约 9 倍，必须配 `dense_loss_weight=3.0` 补齐传给共享主干的梯度幅度。
+- **纯均匀回放 + 温和 PAL（Fujimoto et al., NeurIPS 2020）**：`replay_prescreen_enabled=false, critic_td_filter_enabled=false, critic_pal_enabled=true, min_td=1.0, alpha=0.25, max_weight=3.0`。零分布偏移、不饿死平稳巡航步，仅温和抬高顶部离群 TD 样本权重。
+- **标准延迟策略更新与正则护栏**：`actor_update_interval=2, alpha_update_interval=2, weight_decay=0.01, max_grad_norm=0.5`。彻底消除高并发初期 `mu_raw` 飙升导致的 `tanh` 饱和死区。
+- **探索温度防塌缩耦合**：`target_entropy=-1.8 → -3.5 (start_frac=0.15, anneal_steps=10B)` + `alpha_lr=0.0002`。修复原 `-2.2 + 5e-4` 导致 `log_alpha` 在 150M 前跌至 `-8.6` 压低车速与 goal 的问题。
+- **奖励对数压缩 + 缩放**：`train.normalize_rewards=true`（`sign(r)*log1p(|r|)`）+ `reward_scale=5.0`。用于稳住单步大惩罚早期尖峰，配合 `TS-DSAC` 兼顾小奖励灵敏度。
+- **高并发工程优化**：`replay_compact_next_obs=true`（4090 显存从 ~19 GB 降至 ~12.9 GB，纯无损）、`critic_backbone=shared`、`critic_head_layer_norm=true`、`compact_heads=false`、`compile_mode=reduce-overhead`、`amp_dtype=bf16`、`fp32_heads=true`。
+
+#### 已实验证伪并明确淘汰的配置 / 组件
+- **自研 `replay_prescreen` + `adaptive_utd`**（`p4c`、`p5b`）：过采样高 TD 样本会系统性压低 `lane_center`（10B 时拖垮 CARLA `IP`），且与弱正则耦合脆弱，已彻底关闭。
+- **强激活 `PAL`（`min_td=0.2, alpha=0.4`，`p7a`）**：将 `max_w` 推至 `5.43`、`critic_grad_norm` 飙升 4×，与 DSAC 异方差校准冲突（136M `dist/inf` 仅 `28.8m` vs `p6c` `85.8m`）。
+- **关闭 `normalize_rewards`（`p2b` `rs=5.0`、`p5a` `rs=2.0`）**：早期未压缩大惩罚直接将 Actor 推入 `tanh` 饱和死区（`mu_raw_abs > 9`, `actor_grad_norm = 0`）。
+- **紧凑头 `compact_heads=true`（`p7b`）**：仅提速 +8%（`288k`），但 1 层浅头导致 `TS-DSAC` 双头容量不足、`q_dn_std` 膨胀近 2×（`0.698` vs `0.360`）、`critic_grad_norm` 升至 `11.78`。
+- **`utd=3.0`（`p6b`）**：虽单步样本效率高，但在 `reduce-overhead` CUDAGraphs 下触发周期性显存池回收，SPS 锯齿跌至 `21k–70k`。
+- **其余已排除项**：`critic_backbone=independent`（`p2a`，慢 28% 且收敛差）、`buffer_size=512`（`p1b`，自博弈过期样本过多）、`batch_size=32768`（`p1a/p4b`，降低更新频次或吞吐）、`num_steps=1`（`p4d`，0.3s 视野过短碰撞飙升）、`gamma=0.995`（`p3c`，`dq_da` 暴涨塌缩）、`critic_max_grad_norm=5.0`（`p4a`，早期 TD 尖峰击穿 Critic）。
+
+### 3. 最终定型超参布局（`p7c`，可直接用于论文附录与长跑复现）
+
+| 板块 | 关键配置项与定型取值 |
+|---|---|
+| **并发与显存** | `vec.num_envs=16`（16,384 agents），`buffer_size=256`（4.19M transitions），`batch_size=16384`，`replay_compact_next_obs=true`，`compile_mode=reduce-overhead`，`amp=true (bf16)`，显存 ~12.9 GB，4090 吞吐 ~250–266k SPS |
+| **网络结构** | `policy.backbone_layer_norm=true`，`critic_backbone=shared`，`critic_obs_embed_dim=512`，`critic_action_embed_dim=128`，`actor_hidden_dim=512`，`critic_hidden_dim=1024`，`critic_head_layer_norm=true`，`compact_heads=false`，`action_distribution=tanh_mean_gaussian`，`std_max=[-0.3, -1.2]` |
+| **优化与更新** | `utd=2.0`，`num_steps=3`（0.9s 前瞻），`gamma=0.999`，`actor_update_interval=2`，`alpha_update_interval=2`，`target_update_interval=1`，`target_tau=0.008`，`actor_lr=3e-4 → 7.5e-5`，`critic_lr=4e-4 → 1.3e-4`，`weight_decay=0.01`，`max_grad_norm=0.5` |
+| **探索温度** | `auto_alpha=true`，`initial_alpha=0.001`，`alpha_lr=0.0002`，`alpha_weight_decay=0.0`，`target_entropy=-1.8 → -3.5`（`anneal_steps=10B`, `start_frac=0.15`） |
+| **奖励与双头解耦** | `train.normalize_rewards=true`，`reward_scale=5.0`，`bias=0.1`，`sigma_ema_decay=0.995`，`v_min=-100, v_max=100`，`two_scale_critic_enabled=true`，`two_scale_event_threshold=0.25`，`two_scale_dense_bias=0.001`，`two_scale_dense_loss_weight=3.0` |
+| **回放与优先级** | 纯均匀回放（`replay_prescreen_enabled=false`, `critic_td_filter_enabled=false`, `per.enabled=false`）+ 温和 PAL（`critic_pal_enabled=true`, `min_td=1.0`, `alpha=0.25`, `max_weight=3.0`） |
+| **调度与快照** | `train.total_timesteps=1000000000000`（1T 公平调度），`checkpoint_format=weights`，`snapshot_interval_steps=1000000000`（每 1B 自动归档独立权重） |
+
+标准启动命令模板（1B 验收示例；改 `stop_after_epochs` 即可直跑 10B）：
+
+```bash
+opengigaflow train \
+  fastdsac.enabled=true \
+  run_name=fastdsac-champion-p7c-1T \
+  train.data_dir=experiments/fastdsac-champion-p7c-1T \
+  vec.num_envs=16 \
+  policy.backbone_layer_norm=true \
+  train.normalize_rewards=true \
+  fastdsac.reward_scale=5.0 \
+  train.compile_mode=reduce-overhead \
+  train.total_timesteps=1000000000000 \
+  train.stop_after_epochs=61036 \
+  fastdsac.checkpoint_format=weights \
+  fastdsac.snapshot_interval_steps=1000000000 \
+  fastdsac.replay_compact_next_obs=true \
+  fastdsac.compact_heads=false \
+  fastdsac.buffer_size=256 \
+  fastdsac.batch_size=16384 \
+  fastdsac.utd=2.0 \
+  fastdsac.critic_head_layer_norm=true \
+  fastdsac.weight_decay=0.01 \
+  fastdsac.actor_update_interval=2 \
+  fastdsac.alpha_update_interval=2 \
+  fastdsac.actor_lr=0.0003 \
+  fastdsac.actor_lr_end=0.000075 \
+  fastdsac.critic_lr=0.0004 \
+  fastdsac.critic_lr_end=0.00013 \
+  fastdsac.target_tau=0.008 \
+  fastdsac.alpha_lr=0.0002 \
+  fastdsac.target_entropy=-1.8 \
+  fastdsac.target_entropy_end=-3.5 \
+  fastdsac.target_entropy_anneal_steps=10000000000 \
+  fastdsac.target_entropy_anneal_start_frac=0.15 \
+  fastdsac.critic_td_filter_enabled=false \
+  fastdsac.replay_prescreen_enabled=false \
+  fastdsac.critic_pal_enabled=true \
+  fastdsac.critic_pal_min_td=1.0 \
+  fastdsac.critic_pal_alpha=0.25 \
+  fastdsac.critic_pal_max_weight=3.0 \
+  fastdsac.two_scale_critic_enabled=true \
+  fastdsac.two_scale_event_threshold=0.25 \
+  fastdsac.two_scale_dense_bias=0.001 \
+  fastdsac.two_scale_dense_loss_weight=3.0 \
+  swanlab=true \
+  swanlab_project=opengigaflow
+```
+
+## RLPD-FastDSAC 人类驾驶数据自博弈链路（Step 1 + Step 2）
+
+### 1. 实验目标与架构
+
+采用 PPO、HR-PPO、FastDSAC、RLPD-FastDSAC 的 2×2 对照设计。PPO 使用 on-policy 自博弈更新，HR-PPO 在此基础上使用人类数据约束策略；FastDSAC 的 off-policy 更新可直接从固定人类数据与在线经验中混合采样，使 Critic 与 Actor 同时学习人类轨迹的奖励和长期价值，BC 为可选辅助项。实验设计见 [RLPD-FastDSAC 人类驾驶数据计划](docs/rlpd_fastdsac_human_demo_plan.md)。
+
+### 2. Step 1：Waymo 数据提取与回放验证
+
+已有 Waymo 数据历史服务器根目录为 `/home2T/cyy/womd_native_1213`，转换器为 Waymo native 仓库的 `data_utils/womd_to_opengigaflow3_map.py`。本地使用 `data/waymo_demo_sample/native_converted`，通过 native BIN reader 和 Waymo audit 仓库的 `data_utils/build_womd_vehicle_routes.py` 构建路线，从 0.1s 日志均匀降采样至 0.3s（stride=3）。
+
+- `scripts/extract_human_demos.py` 使用每个仿真步的有符号实际速度（由 ego observation 的原生速度归一化还原）与实际全局航向，闭环反演纵向及横向 jerk。
+- `--agents sdc` 默认仅提取 SDC；`--agents all` 逐辆提取初始有效且有合法路线的人类车辆，其他车辆保持日志回放。转换阶段可同时为多车创建路线。整条轨迹累计位移低于 2m 时过滤；中间正常停车保留。
+- `--goal-source gt_map` 为默认值，支持 `gt` 和 `route`。回放检查碰撞、出界、红灯与停牌违规，并使用原始日志的车框重叠记录筛查。每段数据重新执行动作，核对 observation/reward。
+- `--shard-size N` 将单个分片限制为 N 条 transition，并将 `--output` 解释为分片目录；`--max-hours H` 按实际有效 transition 截断。报告和分片 metadata 记录 `total_driving_hours = transitions * dt / 3600`，分片内部记录独立时长。
+- 采用文件夹批量读取与逐片写盘。跨分片边界按截断处理，以免 n-step 跨越缺失的后续数据。
+
+2026-12-19，本地五个 Waymo 场景（dt=0.3s，轨迹为实际保留的连续片段）：
+
+| 提取方式 | 有效轨迹 | Transitions | 驾驶小时 | ADE（m） | FDE（m） | 回放碰撞率 / 出界率 |
+|---|---:|---:|---:|---:|---:|---:|
+| 原有 SDC / gt | 2 | 58 | 0.004833 | 0.1206 | 0.3015 | 0% / 0% |
+| 闭环 SDC / gt | 2 | 60 | 0.005000 | 0.1988 | 0.4081 | 0% / 0% |
+| 闭环 SDC / gt_map | 2 | 60 | 0.005000 | 0.1988 | 0.4081 | 0% / 0% |
+| 闭环多车 / gt_map（重新构建多车路线） | 45 | 761 | 0.063417 | 0.2882 | 0.6195 | 0% / 0% |
+
+原样例每张地图只有一条 SDC route，多车扩量使用同五张 native 地图补建路线。多车数据相比闭环 SDC 的有效驾驶时长增加约 12.68 倍。保留片段的红灯、停牌违规率均为 0%，多车回放的 observation/reward 最大复现误差均为 0。闭环 SDC 多保留 2 条 transition，ADE/FDE 同时升高；本批次 gt_map 与 gt 的回放误差和保留量相同；动作最大绝对差为 0，观测最大绝对差为 1.0。批量提取默认采用 gt_map，使目标点使用地图中心线语义。
+
+### 3. Step 2：FastDSAC 混合回放与吞吐优化
+
+核心文件为 `opengigaflow/fast_dsac.py`、`opengigaflow/ocean/torch.py`、`opengigaflow/rl.py`、`opengigaflow/config_schema.py` 与 `opengigaflow/config/opengigaflow.yaml`。
+
+- DemoReplayBuffer 是固定的只读回放，支持单文件或分片目录，使用 learner 的 gamma、n-step 和奖励变换；分别从在线与 Demo 回放采样，按 agent-step 线性退火 demo_ratio。PER 的 priority 回写仅更新在线样本，Demo 权重固定为 1。
+- Q-Filtered BC 使用 Q(s, a_human) > Q(s, a_policy) 门控，仅对 is_demo 样本施加 MSE 或 NLL；以 batch 内 Demo 数作为归约分母。
+- 纯 RLPD 的非诊断轮次无需额外 Demo Critic 前向。BC 关闭 Q-Filter 时同样省去该前向。启用 Q-Filter 时仅计算必要的 Q 比较；日志均值等归约只在诊断轮次计算。
+- BC 采用原 batch 静态形状掩码归约，复用本轮 Actor 计算的分布，非诊断更新可运行 torch.compile。诊断更新保留 eager 路径。
+- storage_device=auto 时，CUDA learner 且 Demo 张量总量小于 4GiB、显存可用时常驻 learner GPU，采样无需 PCIe 传输。CPU 驻留时，对 CUDA learner 的采样批进行 pinned-memory 非阻塞传输。纯在线 FastDSAC 仍可单独运行。
+
+### 4. 配置速查表
+
+以下配置均位于 `fastdsac.demo_replay`。
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | false | 开启 RLPD 混合回放 |
+| `path` | null | Demo .pt 文件或分片目录 |
+| `demo_ratio` | 0.5 | 初始每批 Demo 占比 |
+| `demo_ratio_end` | null | 可选退火目标，允许 0 |
+| `demo_ratio_anneal_steps` | null | 线性退火的采集 agent-step 数 |
+| `bc_weight` | 0.0 | BC 权重，0 为纯 RLPD |
+| `bc_q_filter` | true | Q 比较门控 |
+| `bc_loss_type` | mse | mse / nll |
+| `max_transitions` | null | Demo 加载数量上限 |
+| `storage_device` | auto | auto / cpu / cuda，cuda 需要 CUDA learner |
+
+### 5. 常用命令
+
+在项目本地激活环境后运行。
+
+```bash
+source .venv/bin/activate
+# SDC 回放与验证
+python scripts/extract_human_demos.py --maps data/waymo_demo_sample/compatible_dt03 --goal-source gt_map --output output/demo_sdc.pt
+
+# 从原始 native 地图补建多车路线、提取和分片（最多 0.5h）
+python scripts/extract_human_demos.py   --native-source data/waymo_demo_sample/native_converted   --native-reader ~/projects/PufferDrive3.0_waymo_native/data_utils/mirror_map_bin.py   --route-builder ~/projects/PufferDrive3.0_waymo_audit/data_utils/build_womd_vehicle_routes.py   --maps output/demo_maps_dt03 --stride 3 --agents all --goal-source gt_map   --shard-size 100000 --max-hours 0.5 --output output/demo_05h
+
+# 纯 RLPD
+opengigaflow train fastdsac.enabled=true fastdsac.demo_replay.enabled=true   fastdsac.demo_replay.path=output/demo_05h fastdsac.demo_replay.bc_weight=0   fastdsac.demo_replay.storage_device=auto swanlab=true swanlab_project=opengigaflow run_name=rlpd-fastdsac-05h
+
+# RLPD + Q-Filtered BC
+opengigaflow train fastdsac.enabled=true fastdsac.demo_replay.enabled=true   fastdsac.demo_replay.path=output/demo_05h fastdsac.demo_replay.bc_weight=0.1   fastdsac.demo_replay.bc_q_filter=true fastdsac.demo_replay.storage_device=auto   swanlab=true swanlab_project=opengigaflow run_name=rlpd-fastdsac-bc-05h
+
+# 纯在线 FastDSAC
+opengigaflow train fastdsac.enabled=true fastdsac.demo_replay.enabled=false   swanlab=true swanlab_project=opengigaflow run_name=fastdsac-online
+
+# 单元测试
+python -m pytest tests/unit_tests/test_fastdsac_demo_replay.py -q
+python -m pytest tests/unit_tests -q
+```
+
+五场景对比报告（本地）：`output/step1_delivery_gt.json`、`output/step1_delivery_gt_map.json`、`output/step1_delivery_all/report.json`。
+
+### 6. 本地验证结果
+
+- 486 项单元测试分三批及 CUDA BC 编译专项执行，481 项通过、5 项按自身条件跳过。其中 DemoReplayBuffer 专项 34 项全部通过，覆盖 CPU / auto / CUDA 驻留、PER 隔离、MSE/NLL 掩码归约、额外 Critic 前向次数及编译调度。RTX 4060 Laptop GPU 上实际执行 torch.compile 的 Q-Filtered BC 更新通过。
+- 三组本地 CPU 端到端训练（纯 RLPD、RLPD + BC、纯在线）均完成 144 agent-steps、8 次 Critic 更新、8 次 Actor 更新，并保存 checkpoint；RLPD 组 Demo 占比 0.5，BC 组诊断损失为 0.08858。使用最终分片目录 `output/step1_delivery_all`。
+- 0.001 小时截断验证得到 12 条 transition；保留的多车数据按完整轨迹优先分到五个分片，单片上限为 200 条。
+- 仿真 rollout golden 通过。原 PPO train golden 在本地 Torch 2.13 / 原生 CPU 运行出现指标偏差；使用 HEAD 的 PPO 源码复现完全相同的偏差。仓库 golden 固定 Torch 2.11 CPU 与 QEMU Haswell，本地缺少对应环境，尚未通过该项 golden 检查。保留原 golden 数值。
+- 全部数据构建、训练与验证均在本地 WSL 执行。4090 大 batch 的 SPS 和显存占用等待目标硬件测量。
+
+## Waymo SDC-only 三档人类驾驶数据（dt=0.3s）
+
+数据根目录为 `data/waymo_sdc_demos_dt03/`。使用 `--agents sdc --goal-source gt_map --stride 3`，按完整保留轨迹段边界构建严格前缀嵌套的 10min、30min 和 3h 数据。来源包括实验室服务器两个真实 native 工作目录和原始 WOMD training TFRecord，本地 WSL 完成地图转换、提取与闭环回放验证。
+
+| 档位 | 扫描场景 | 有效 SDC | 保留率 | transitions | 实际时长（h） | ADE（m） | FDE（m） | 碰撞 / 出界 / 红灯 / 停牌违规率 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 10min | 92 | 71 | 77.17% | 1990 | 0.165833 | 0.0992 | 0.2062 | 均为 0% |
+| 30min | 300 | 210 | 70.00% | 6004 | 0.500333 | 0.1041 | 0.2071 | 均为 0% |
+| 3h | 2119 | 1293 | 61.02% | 35994 | 2.999500 | 0.1058 | 0.2300 | 均为 0% |
+
+- `fastdsac.demo_replay.path` 可分别设置为 `data/waymo_sdc_demos_dt03/tiers/10min`、`data/waymo_sdc_demos_dt03/tiers/30min`、`data/waymo_sdc_demos_dt03/tiers/3h`。
+- 三档均通过 `DemoReplayBuffer` 本地 CPU 加载验证，dt=0.3、obs_dim=824、act_dim=2、有限值、严格文件前缀及 n_steps=3 轨迹边界均匹配。
+- HR-PPO 的离散 BC 锚点直接复用同一档位的 `observations` 和 `actions`。通过原生 4×3 jerk 动作表将连续动作映射为离散类别，使用相应地图进行评估。
+- 数据字典、动作分布、筛选口径、逐场景来源和 30h 续跑说明见 [README](data/waymo_sdc_demos_dt03/README.md) 和 [manifest](data/waymo_sdc_demos_dt03/manifest.json)。
+
+## HR-PPO 离散 BC 锚点适配
+
+BC 使用与 RLPD-FastDSAC 相同的 `data/waymo_sdc_demos_dt03/tiers/{10min,30min,3h}`。按照物理 jerk 最近邻生成 12 类标签，按 `episode_id` 划分训练集和验证集。模型复用 `DriveBackbone` 与 PPO actor head，保存验证损失最低的一轮。观测的 `[11:29]` 为 18 个 reward conditioning 数值，训练时从演示数据读取标称值，PPO 更新时可在锚点输入副本中恢复这些值。
+
+| 配置（`train.bc_anchor.*`） | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `false` | 启用冻结锚点，需 `policy.action_type=discrete` |
+| `checkpoint_path` | `null` | BC 权重路径 |
+| `kl_coef` | `0.1` | KL 权重 |
+| `kl_coef_end` / `kl_coef_anneal_steps` | `null` | 可选线性退火终点及全局 agent 步数 |
+| `kl_direction` | `forward` | `KL(anchor || policy)`，亦支持 `reverse` |
+| `reset_reward_conditioning` | `true` | 恢复锚点训练时的标称 conditioning |
+
+正式训练示例（4090，依次训练）：
+
+```bash
+source .venv/bin/activate
+for tier in 10min 30min 3h; do
+  python scripts/train_bc_anchor.py --data-dir data/waymo_sdc_demos_dt03/tiers/$tier \
+    --output models/bc_anchors/$tier.pt --device cuda --max-epochs 100 --val-patience 10 --seed 42
+done
+```
+
+在同一 PPO 环境配置下启动 HR-PPO（沿用本仓库当前 1T 公共训练调度）：
+
+```bash
+export SWANLAB_LOGDIR=./swanlog
+for tier in 10min 30min 3h; do
+  run_name=HR-PPO-${tier}-kl0.1-seed42-$(date +%Y%m%d-%H%M%S)
+  python -m opengigaflow.rl train policy.action_type=discrete fastdsac.enabled=false \
+    train.bc_anchor.enabled=true train.bc_anchor.checkpoint_path=models/bc_anchors/$tier.pt \
+    train.bc_anchor.kl_coef=0.1 train.seed=42 train.total_timesteps=1000000000000 \
+    swanlab=true swanlab_project=opengigaflow \
+    run_name=$run_name train.data_dir=experiments/$run_name
+done
+```
+
+日志包含 `losses/bc_kl_loss`、`losses/bc_kl_weighted`、`losses/bc_anchor_entropy`、`losses/bc_kl_coef`。本地 10min 演示训练 5 轮，训练 loss 从 1.760077 降至 0.868080，最佳验证 loss 0.977728（第 3 轮），准确率 61.58%。
+
+本地新增单元测试 8 项通过。CPU 上使用真实 Drive 环境各运行 32 agent steps（2 次 PPO 更新），HR-PPO 的 KL 从 1.495586 降到 1.423589，锚点熵从 0.991733 到 0.992877，最终加权 KL 为 0.142359。纯 PPO 完成两次更新，日志中没有 BC 字段。本地缺少 TensorBoard，短程运行通过自定义本地日志记录器读取指标。多卡 DDP 尚未实机运行。
+按固定 48 步计划先运行 32 步后重启，HR-PPO 成功恢复第 2 轮，完成第 3 轮（48 步），继续记录 KL 和锚点熵。

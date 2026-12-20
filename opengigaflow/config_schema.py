@@ -4,6 +4,7 @@ import copy
 import inspect
 import math
 import os
+from pathlib import Path
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
@@ -324,7 +325,19 @@ class DrivePolicyConfig:
 
 
 @dataclass
+class BCAnchorConfig:
+    enabled: bool = False
+    checkpoint_path: str | None = None
+    kl_coef: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.1)
+    kl_coef_end: float | None = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=None)
+    kl_coef_anneal_steps: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
+    kl_direction: str = "forward"
+    reset_reward_conditioning: bool = True
+
+
+@dataclass
 class TrainingConfig:
+    bc_anchor: BCAnchorConfig = field(default_factory=BCAnchorConfig)
     seed: int | None = MISSING
     final_model_name: str = _constrained_field(NONEMPTY_STRING_CONSTRAINT)
     torch_deterministic: bool = MISSING
@@ -421,6 +434,20 @@ class FastDSACPERConfig:
     alpha: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.4)
     beta0: float = _constrained_field(PROBABILITY_CONSTRAINT, default=0.4)
     epsilon: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1e-6)
+
+
+@dataclass
+class FastDSACDemoReplayConfig:
+    enabled: bool = False
+    path: str | None = None
+    demo_ratio: float = 0.5
+    demo_ratio_end: float | None = None
+    demo_ratio_anneal_steps: int | None = None
+    bc_weight: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.0)
+    bc_q_filter: bool = True
+    bc_loss_type: str = "mse"
+    storage_device: str = "auto"
+    max_transitions: int | None = _constrained_field(POSITIVE_INT_CONSTRAINT, default=None)
 
 
 class FastDSACCheckpointFormat(Enum):
@@ -522,6 +549,7 @@ class FastDSACConfig:
     use_per: bool | None = None
     auto_alpha: bool = True
     per: FastDSACPERConfig = field(default_factory=FastDSACPERConfig)
+    demo_replay: FastDSACDemoReplayConfig = field(default_factory=FastDSACDemoReplayConfig)
     critic_pal_enabled: bool = False
     critic_pal_alpha: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT, default=0.5)
     critic_pal_min_td: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1.0)
@@ -682,6 +710,18 @@ def _validate_cross_field_constraints(config, context):
         _raise_config_error(context, "env.num_goals", f"must not exceed {binding.MAX_GOALS}")
 
     train = config["train"]
+    anchor = train["bc_anchor"]
+    if anchor["enabled"]:
+        if not anchor["checkpoint_path"]:
+            _raise_config_error(context, "train.bc_anchor.checkpoint_path", "required when enabled")
+        if config["policy"]["action_type"] != "discrete" or config.get("fastdsac", {}).get("enabled"):
+            _raise_config_error(context, "train.bc_anchor", "requires discrete PPO")
+        if not env["reward_conditioning"]:
+            _raise_config_error(context, "train.bc_anchor", "requires reward conditioning observation layout")
+        if anchor["kl_direction"] not in ("forward", "reverse"):
+            _raise_config_error(context, "train.bc_anchor.kl_direction", "must be forward or reverse")
+        if (anchor["kl_coef_end"] is None) != (anchor["kl_coef_anneal_steps"] is None):
+            _raise_config_error(context, "train.bc_anchor", "annealing requires both end and steps")
     if train["render_num_maps"] is not None and train["render_num_maps"] > config["env"]["num_maps"]:
         _raise_config_error(context, "train.render_num_maps", "must not exceed env.num_maps")
     if not context.startswith("evaluation") and not config.get("fastdsac", {}).get("enabled", False):
@@ -780,6 +820,26 @@ def validate_opengigaflow_config(config, context) -> None:
     if std_min is not None and std_max is not None and std_min > std_max:
         _raise_config_error(context, "policy.continuous_std_min", "must be <= policy.continuous_std_max")
     fastdsac = config.get("fastdsac", {})
+    demo = fastdsac.get("demo_replay")
+    if demo:
+        if not 0 < demo["demo_ratio"] < 1:
+            _raise_config_error(context, "fastdsac.demo_replay.demo_ratio", "must be in (0, 1)")
+        end, steps = demo["demo_ratio_end"], demo["demo_ratio_anneal_steps"]
+        if (end is None) != (steps is None) or (end is not None and not (0 <= end <= demo["demo_ratio"] and steps > 0)):
+            _raise_config_error(context, "fastdsac.demo_replay", "requires a valid end ratio and positive anneal steps together")
+        if demo["storage_device"] not in ("auto", "cpu", "cuda"):
+            _raise_config_error(context, "fastdsac.demo_replay.storage_device", "must be auto, cpu or cuda")
+        if demo["bc_loss_type"] not in ("mse", "nll"):
+            _raise_config_error(context, "fastdsac.demo_replay.bc_loss_type", "must be mse or nll")
+        if demo["enabled"]:
+            path = Path(demo["path"]) if demo["path"] else None
+            if path is None or not (
+                (path.is_file() and path.suffix == ".pt")
+                or (path.is_dir() and any(shard.is_file() for shard in path.glob("*.pt")))
+            ):
+                _raise_config_error(context, "fastdsac.demo_replay.path", "must identify a .pt file or directory of .pt shards")
+            if fastdsac["replay_prescreen_enabled"]:
+                _raise_config_error(context, "fastdsac.demo_replay", "replay prescreen is unsupported with demo replay")
     if fastdsac.get("enabled"):
         for name in ("actor_hidden_dim", "critic_hidden_dim"):
             width = fastdsac[name]
