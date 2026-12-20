@@ -20,6 +20,7 @@ from torch.distributions import Independent, Normal, TanhTransform
 
 LOG_ALPHA_MIN = -12.0
 LOG_ALPHA_MAX = 2.0
+TWO_SCALE_LOSS_SCALE_FLOOR = 1e-4
 
 PRESCREEN_UNVISITED_SCORE = 1e6
 PRESCREEN_EVENT_SCORE = 1e5
@@ -2164,8 +2165,13 @@ def build_fastdsac(
                     raw_rewards, args, per_weights, return_scores=True, combined_scores=td_scores,
                 )
                 weights = norm_w if norm_w is not None else per_weights
-                for route_terms in terms:
-                    losses.append(sum((term if weights is None else term * weights).mean() for term in route_terms))
+                # Normalize each route by its detached EMA std so Event and Dense gradients stay balanced across scales.
+                for route_terms, (ema1, ema2) in zip(terms, emas):
+                    route_scale = (0.5 * (ema1 + ema2)).detach().clamp_min(TWO_SCALE_LOSS_SCALE_FLOOR)
+                    losses.append(
+                        sum((term if weights is None else term * weights).mean() for term in route_terms)
+                        / route_scale
+                    )
                 qf_loss = losses[0] + args.two_scale_dense_loss_weight * losses[1]
                 mean_std1, mean_std2 = emas[0]
                 qf1_target_next_value = total1
