@@ -2079,7 +2079,10 @@ def resolve_fastdsac_settings(config, defaults):
     validate_prescreen_settings(config)
     validate_rollout_noise_settings(config)
     settings = {}
-    for field in ("rollout_noise_scale_min", "rollout_noise_scale_max", "rollout_noise_schedule"):
+    for field in (
+        "rollout_noise_scale_min", "rollout_noise_scale_max", "rollout_noise_schedule",
+        "actor_q_norm_mode", "actor_q_norm_min_scale",
+    ):
         settings[field] = config.get(field, getattr(defaults, field))
     for field in (
         "utd", "num_updates", "batch_size", "buffer_size", "learning_starts", "actor_hidden_dim", "critic_hidden_dim",

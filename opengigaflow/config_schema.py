@@ -482,6 +482,8 @@ class FastDSACConfig:
     replay_compact_next_obs: bool = False
     critic_head_layer_norm: bool = False
     compact_heads: bool = False
+    actor_q_norm_mode: str | None = None
+    actor_q_norm_min_scale: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=1.0)
     two_scale_critic_enabled: bool = False
     two_scale_event_threshold: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.25)
     two_scale_dense_bias: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT, default=0.001)
@@ -871,6 +873,11 @@ def validate_opengigaflow_config(config, context) -> None:
             validate_prescreen_settings(fastdsac)
         except ValueError as error:
             _raise_config_error(context, "fastdsac.replay_prescreen", str(error))
+        from opengigaflow.fast_dsac import validate_actor_q_norm_settings
+        try:
+            validate_actor_q_norm_settings(fastdsac)
+        except ValueError as error:
+            _raise_config_error(context, "fastdsac", str(error))
         if fastdsac["critic_td_filter_drop_fraction"] > 0.95:
             _raise_config_error(context, "fastdsac.critic_td_filter_drop_fraction", "must be in [0.0, 0.95]")
         for opt in ("actor", "critic", "alpha"):

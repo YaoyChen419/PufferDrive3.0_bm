@@ -43,6 +43,22 @@ def validate_rollout_noise_settings(config):
             raise ValueError("geometric rollout noise requires rollout_noise_scale_min > 0; use linear for zero")
 
 
+def validate_actor_q_norm_settings(config):
+    mode = config.get("actor_q_norm_mode")
+    if mode not in (None, "none", "abs_mean", "std"):
+        raise ValueError("actor_q_norm_mode must be null, none, abs_mean, or std")
+    min_scale = config.get("actor_q_norm_min_scale", 1.0)
+    if type(min_scale) not in (int, float) or not math.isfinite(min_scale) or min_scale <= 0:
+        raise ValueError("actor_q_norm_min_scale must be finite and positive")
+
+
+def actor_q_scale(qf_value, mode, min_scale):
+    detached_q = qf_value.detach().float()
+    if mode == "abs_mean":
+        return detached_q.abs().mean().clamp_min(min_scale)
+    return detached_q.std(unbiased=False).clamp_min(min_scale)
+
+
 def validate_prescreen_settings(config):
     for suffix, lower, upper, exclusive in (
         ("oversample_factor", 1.0, math.inf, False),
@@ -499,6 +515,8 @@ class BaseArgs:
         return updates, max(0.0, credit - updates)
 
     # Actor
+    actor_q_norm_mode: str | None = None
+    actor_q_norm_min_scale: float = 1.0
     std_min: float | list[float] = 0.001
     std_max: float | list[float] = 0.4
     log_std_init: float | list[float] = 0.0
@@ -572,6 +590,7 @@ class BaseArgs:
     def __post_init__(self):
         validate_rollout_noise_settings(vars(self))
         validate_prescreen_settings(vars(self))
+        validate_actor_q_norm_settings(vars(self))
         for name in ("two_scale_event_threshold", "two_scale_dense_bias", "two_scale_dense_loss_weight"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
@@ -2365,7 +2384,15 @@ def build_fastdsac(
                     qf_value = torch.minimum(qf1_value, qf2_value)
                 else:
                     qf_value = (qf1_value + qf2_value) / 2.0
-                actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
+                if args.actor_q_norm_mode in (None, "none"):
+                    actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
+                    if log_actor:
+                        saturation["actor_q_scale"] = qf_value.new_ones((), dtype=torch.float32)
+                else:
+                    q_scale = actor_q_scale(qf_value, args.actor_q_norm_mode, args.actor_q_norm_min_scale)
+                    actor_loss = (-qf_value / q_scale + log_alpha.exp().detach() * new_log_prob).mean()
+                    if log_actor:
+                        saturation["actor_q_scale"] = q_scale
                 demo_metrics = {}
                 if "is_demo" in data and (log_actor or bc_enabled):
                     demo_mask = data["is_demo"]
