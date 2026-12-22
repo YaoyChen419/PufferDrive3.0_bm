@@ -1,6 +1,7 @@
 """FastDSAC core from luge66/FastDSAC@7c916b430d474ee80df0dc391ddfd1c90c50bbe0."""
 
 import math
+from copy import deepcopy
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -50,6 +51,21 @@ def validate_actor_q_norm_settings(config):
     min_scale = config.get("actor_q_norm_min_scale", 1.0)
     if type(min_scale) not in (int, float) or not math.isfinite(min_scale) or min_scale <= 0:
         raise ValueError("actor_q_norm_min_scale must be finite and positive")
+
+
+def validate_actor_kl_settings(config):
+    coef = config.get("actor_kl_coef", 0.0)
+    if type(coef) not in (int, float) or not math.isfinite(coef) or coef < 0:
+        raise ValueError("actor_kl_coef must be finite and nonnegative")
+    tau = config.get("actor_target_tau")
+    if tau is not None and (type(tau) not in (int, float) or not math.isfinite(tau) or not 0 < tau <= 1):
+        raise ValueError("actor_target_tau must be finite and in (0, 1]")
+
+
+def actor_target_kl(distribution, target_mean, target_std):
+    current = Normal(distribution.mean.float(), distribution.std.float(), validate_args=False)
+    target = Normal(target_mean.detach().float(), target_std.detach().float(), validate_args=False)
+    return torch.distributions.kl_divergence(current, target).sum(-1).mean()
 
 
 def actor_q_scale(qf_value, mode, min_scale):
@@ -414,6 +430,8 @@ class Actor(nn.Module):
 
 
 class FastDSACActor(Protocol):
+    def distribution_parameters(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]: ...
+
     def __call__(
         self, observations: torch.Tensor, *, clip: float | None = None,
         saturation: dict[str, torch.Tensor] | None = None,
@@ -517,6 +535,8 @@ class BaseArgs:
     # Actor
     actor_q_norm_mode: str | None = None
     actor_q_norm_min_scale: float = 1.0
+    actor_kl_coef: float = 0.0
+    actor_target_tau: float | None = None
     std_min: float | list[float] = 0.001
     std_max: float | list[float] = 0.4
     log_std_init: float | list[float] = 0.0
@@ -591,6 +611,9 @@ class BaseArgs:
         validate_rollout_noise_settings(vars(self))
         validate_prescreen_settings(vars(self))
         validate_actor_q_norm_settings(vars(self))
+        validate_actor_kl_settings(vars(self))
+        if self.actor_kl_coef > 0 and self.actor_target_tau is None and not 0 < self.tau <= 1:
+            raise ValueError("tau must be in (0, 1] when used as actor_target_tau")
         for name in ("two_scale_event_threshold", "two_scale_dense_bias", "two_scale_dense_loss_weight"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
@@ -2031,6 +2054,8 @@ def build_fastdsac(
     else:
         reward_normalizer = nn.Identity()
     actor = actor_factory()
+    actor_target = deepcopy(actor).requires_grad_(False) if args.actor_kl_coef > 0 else None
+    actor_target_tau = args.tau if args.actor_target_tau is None else args.actor_target_tau
     actor_detach = actor_factory()
     from_module(actor).data.to_module(actor_detach)
     policy = actor_detach.get_actions
@@ -2362,7 +2387,7 @@ def build_fastdsac(
                 else data["observations"]
             )
             bc_enabled = update_actor and "is_demo" in data and args.demo_bc_weight > 0
-            if bc_enabled:
+            if bc_enabled or (update_actor and actor_target is not None):
                 new_actions, new_log_prob, distribution = actor(
                     data["observations"], saturation=saturation, return_distribution=True
                 )
@@ -2393,6 +2418,15 @@ def build_fastdsac(
                     actor_loss = (-qf_value / q_scale + log_alpha.exp().detach() * new_log_prob).mean()
                     if log_actor:
                         saturation["actor_q_scale"] = q_scale
+                if actor_target is not None:
+                    with torch.no_grad():
+                        target_mean, target_std = actor_target.distribution_parameters(data["observations"])
+                    actor_kl = actor_target_kl(distribution, target_mean, target_std)
+                    actor_kl_loss = args.actor_kl_coef * actor_kl
+                    actor_loss = actor_loss + actor_kl_loss
+                    if log_actor:
+                        saturation["actor_target_kl"] = actor_kl.detach()
+                        saturation["actor_target_kl_loss"] = actor_kl_loss.detach()
                 demo_metrics = {}
                 if "is_demo" in data and (log_actor or bc_enabled):
                     demo_mask = data["is_demo"]
@@ -2612,6 +2646,8 @@ def build_fastdsac(
             logs_dict.update(policy_update(
                 policy_data, update_actor=actor_due, update_alpha=alpha_due, log_actor=diagnostics
             ))
+        if actor_due and actor_target is not None:
+            soft_update(actor, actor_target, actor_target_tau)
         if target_due:
             soft_update(qnet, qnet_target, args.tau)
         return logs_dict
@@ -2645,6 +2681,7 @@ def build_fastdsac(
         asymmetric_obs=envs.asymmetric_obs,
         actor=actor,
         actor_detach=actor_detach,
+        actor_target=actor_target,
         qnet=qnet,
         qnet_target=qnet_target,
         log_alpha=log_alpha,

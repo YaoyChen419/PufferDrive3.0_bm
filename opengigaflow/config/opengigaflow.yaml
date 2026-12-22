@@ -414,6 +414,8 @@ fastdsac:
   actor_hidden_dim: 512
   actor_q_norm_mode: null  # null or none disables; abs_mean or std uses the total batch Q.
   actor_q_norm_min_scale: 1.0
+  actor_kl_coef: 0.0
+  actor_target_tau: null  # Null uses target_tau for the EMA policy.
   critic_hidden_dim: 1024
   critic_backbone: shared  # shared or independent per Q network
   # Optional Drive Critic feature-action alignment projections (Linear -> LayerNorm -> GELU); 0 or null keeps raw dims.

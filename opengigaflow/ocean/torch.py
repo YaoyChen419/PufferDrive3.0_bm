@@ -434,10 +434,13 @@ class FastDSACDriveActor(nn.Module):
                 return self.head.get_actions(features.float(), is_deterministic, return_log_prob=return_log_prob, noise_scale=noise_scale)
         return self.head.get_actions(features, is_deterministic, return_log_prob=return_log_prob, noise_scale=noise_scale)
 
-    def forward_eval(self, observations):
+    def distribution_parameters(self, observations):
         features = self.backbone(observations)
         with torch.autocast(device_type=features.device.type, enabled=False) if self.fp32_heads else contextlib.nullcontext():
-            mean, std = self.head.distribution_parameters(features.float() if self.fp32_heads else features)
+            return self.head.distribution_parameters(features.float() if self.fp32_heads else features)
+
+    def forward_eval(self, observations):
+        mean, std = self.distribution_parameters(observations)
         distribution = torch.distributions.Normal(mean, std)
         if self.head.squashed:
             distribution = opengigaflow.pytorch.TanhNormal(

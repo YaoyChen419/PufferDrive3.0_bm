@@ -1689,6 +1689,7 @@ def fastdsac_model_state(args, learner, stats):
 
     return {
         "actor": learner.actor.state_dict(),
+        **({"actor_target": learner.actor_target.state_dict()} if learner.actor_target is not None else {}),
         "critic": learner.qnet.state_dict(),
         "target_critic": learner.qnet_target.state_dict(),
         "log_alpha": learner.log_alpha.detach(),
@@ -1771,6 +1772,11 @@ def save_fastdsac_checkpoint(args, learner, replay, collection_round, stats, mon
 
 def load_fastdsac_weights(learner, model, *, warm_start_num_agents=None):
     opengigaflow.pytorch.load_policy_weights(learner.actor, model["actor"])
+    if learner.actor_target is not None:
+        if "actor_target" in model:
+            opengigaflow.pytorch.load_policy_weights(learner.actor_target, model["actor_target"])
+        else:
+            learner.actor_target.load_state_dict(learner.actor.state_dict())
     opengigaflow.pytorch.load_policy_weights(learner.qnet, model["critic"])
     opengigaflow.pytorch.load_policy_weights(learner.qnet_target, model["target_critic"])
     with torch.no_grad():
@@ -2081,7 +2087,7 @@ def resolve_fastdsac_settings(config, defaults):
     settings = {}
     for field in (
         "rollout_noise_scale_min", "rollout_noise_scale_max", "rollout_noise_schedule",
-        "actor_q_norm_mode", "actor_q_norm_min_scale",
+        "actor_q_norm_mode", "actor_q_norm_min_scale", "actor_kl_coef", "actor_target_tau",
     ):
         settings[field] = config.get(field, getattr(defaults, field))
     for field in (
