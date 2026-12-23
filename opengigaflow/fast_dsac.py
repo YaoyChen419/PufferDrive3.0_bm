@@ -1278,6 +1278,9 @@ class FastDSACReplay(SimpleReplayBuffer):
         self._active_agent_ids_dirty = False
 
     def _track_active_agents(self, agent_ids):
+        # Counts only grow until restore, which rebuilds the active layout.
+        if self.active_agent_ids.numel() == self.valid_counts.numel():
+            return
         if torch.is_tensor(agent_ids) and agent_ids.device.type != "cpu":
             self._active_agent_ids_dirty = True
             return
@@ -1293,9 +1296,10 @@ class FastDSACReplay(SimpleReplayBuffer):
         ids = torch.as_tensor(agent_ids, device=self.device)
         positions = self.write_positions[ids]
         successor = transitions["next"]
+        observations = transitions["observations"].to(self.observations.dtype)
         if self.replay_compact_next_obs:
-            self._preserve_boundaries(ids, positions, transitions)
-        self.observations[ids, positions] = transitions["observations"].to(self.observations.dtype)
+            self._preserve_boundaries(ids, positions, transitions, observations)
+        self.observations[ids, positions] = observations
         self.actions[ids, positions] = transitions["actions"]
         if self.replay_compact_next_obs:
             self.latest_next_observations[ids] = successor["observations"].to(self.observations.dtype)
@@ -1310,21 +1314,23 @@ class FastDSACReplay(SimpleReplayBuffer):
         self.valid_counts[ids] = (self.valid_counts[ids] + 1).clamp_max(self.buffer_size)
         return ids, positions
 
-    def _preserve_boundaries(self, ids, positions, transitions):
+    def _preserve_boundaries(self, ids, positions, transitions, observations):
         old_ptr = self.boundary_ptr[ids, positions].long()
         self.boundary_owners[old_ptr[old_ptr >= 0]] = -1
         self.boundary_ptr[ids, positions] = -1
         previous = (positions - 1) % self.buffer_size
         # Preserve terminal successors too: gather exposes them even without bootstrap.
-        mismatch = (self.latest_next_observations[ids] != transitions["observations"].to(self.observations.dtype)).any(-1)
+        mismatch = (self.latest_next_observations[ids] != observations).any(-1)
         needed = (self.valid_counts[ids] > 0) & (previous != positions) & (
             self.truncations[ids, previous] | self.dones[ids, previous] | mismatch
             | (transitions["step_ids"] != self.step_ids[ids, previous] + 1))
-        boundary_ids = ids[needed]
-        boundary_positions = previous[needed]
-        count = boundary_ids.numel()
+        # Resolve the variable-length selection only once on CUDA.
+        rows = needed.nonzero(as_tuple=True)[0]
+        count = rows.numel()
         if count == 0:
             return
+        boundary_ids = ids[rows]
+        boundary_positions = previous[rows]
         capacity = self.boundary_owners.numel()
         order = (torch.arange(capacity, device=self.device) + self.boundary_write_pos) % capacity
         free = order[self.boundary_owners[order] < 0]
@@ -1386,8 +1392,9 @@ class FastDSACReplay(SimpleReplayBuffer):
             window_ids = ids.unsqueeze(-1)
             step_ids = self.step_ids[window_ids, window]
             window_dones = self.dones[window_ids, window]
+            terminal = window_dones.bool()
             contiguous = step_ids == step_ids[..., :1] + self.window_offsets
-            contiguous[..., 1:] &= ~window_dones[..., :-1].bool()
+            contiguous[..., 1:] &= ~terminal[..., :-1]
             valid = contiguous.cumprod(dim=-1, dtype=torch.int32).bool()
             effective_n_steps = valid.sum(dim=-1)
             end_indices = (effective_n_steps - 1).unsqueeze(-1)
@@ -1395,15 +1402,16 @@ class FastDSACReplay(SimpleReplayBuffer):
             dones = window_dones.gather(-1, end_indices).flatten()
             rewards = self.rewards[window_ids, window]
             if self.two_scale_critic_enabled:
-                events = (rewards.abs() >= self.two_scale_event_threshold) | window_dones.bool()
+                events = (rewards.abs() >= self.two_scale_event_threshold) | terminal
             if self.reward_transform is not None:
                 rewards = self.reward_transform(rewards)
+            rewards = rewards.masked_fill(~valid, 0)
             if self.two_scale_critic_enabled:
                 event_rewards = rewards.masked_fill(~events, 0)
                 dense_rewards = rewards - event_rewards
-                rewards_ev = (event_rewards.masked_fill(~valid, 0) * self.reward_discounts).sum(dim=-1).flatten()
-                rewards_dn = (dense_rewards.masked_fill(~valid, 0) * self.reward_discounts).sum(dim=-1).flatten()
-            rewards = (rewards.masked_fill(~valid, 0) * self.reward_discounts).sum(dim=-1).flatten()
+                rewards_ev = (event_rewards * self.reward_discounts).sum(dim=-1).flatten()
+                rewards_dn = (dense_rewards * self.reward_discounts).sum(dim=-1).flatten()
+            rewards = (rewards * self.reward_discounts).sum(dim=-1).flatten()
         else:
             dones = self.dones[ids, positions].flatten()
             rewards = self.rewards[ids, positions].flatten()
@@ -1938,11 +1946,12 @@ def upgrade_legacy_optimizer_state(optimizer: optim.Optimizer, state_dict, param
 
 def two_scale_gaussian_terms(mean, std, td, target_sample, mean_std, bias):
     detached_std = std.detach()
+    std_sq = detached_std.square()
     td_bound = 3 * mean_std
     bounded = mean.detach() + (target_sample - mean.detach()).clamp(-td_bound, td_bound)
     return (mean_std.square() + bias) * (
-        -td / (detached_std.square() + bias) * mean
-        - ((mean.detach() - bounded).square() - detached_std.square())
+        -td / (std_sq + bias) * mean
+        - ((mean.detach() - bounded).square() - std_sq)
         / (detached_std.pow(3) + bias) * std
     )
 
@@ -1957,7 +1966,7 @@ def compute_critic_priority_weights(
     raw_rewards: torch.Tensor,
     args: BaseArgs,
     per_weights: torch.Tensor | None = None,
-    *, return_scores: bool = False, combined_scores=None,
+    *, return_scores: bool = False, combined_scores=None, collect_metrics=True,
 ):
     """Compute scale-invariant TD scores, optional PAL/TD-filter normalized weights, and diagnostics."""
     if not (args.critic_pal_enabled or args.critic_td_filter_enabled):
@@ -1973,17 +1982,18 @@ def compute_critic_priority_weights(
         z = (td1.float().abs() + td2.float().abs()) / (2.0 * (mean_std_detach + args.bias))
     else:
         z = combined_scores
-    td_norm_mean = z.mean()
-    ones_scalar = torch.ones((), device=z.device, dtype=torch.float32)
+    norm_w, metrics = _normalize_priority_scores(z, bootstrap, raw_rewards, args, per_weights, collect_metrics)
+    return (norm_w, metrics, z) if return_scores else (norm_w, metrics)
 
-    eff_w = torch.ones_like(z)
+
+@torch.no_grad()
+def _normalize_priority_scores(z, bootstrap, raw_rewards, args, per_weights, collect_metrics):
     if args.critic_pal_enabled:
-        pal_w = (
+        eff_w = (
             z.clamp(min=args.critic_pal_min_td)
             .pow(args.critic_pal_alpha)
             .clamp(max=args.critic_pal_max_weight)
         )
-        eff_w = eff_w * pal_w
 
     if args.critic_td_filter_enabled:
         thresh = torch.quantile(z, args.critic_td_filter_drop_fraction)
@@ -1996,23 +2006,23 @@ def compute_critic_priority_weights(
             )
         if args.critic_td_filter_leak_fraction > 0.0:
             keep_mask = keep_mask | (torch.rand_like(z) < args.critic_td_filter_leak_fraction)
-        eff_w = eff_w * keep_mask.to(eff_w.dtype)
-        filter_kept_fraction = keep_mask.float().mean()
-    else:
-        filter_kept_fraction = ones_scalar
+        mask_weight = keep_mask.float()
+        eff_w = eff_w * mask_weight if args.critic_pal_enabled else mask_weight
 
     if per_weights is not None:
         eff_w = eff_w * per_weights.float()
 
     denom = eff_w.mean().clamp_min(1e-8)
     norm_w = eff_w / denom
-    metrics = {
-        "critic_td_norm_mean": td_norm_mean,
-        "critic_filter_kept_fraction": filter_kept_fraction,
-        "critic_pal_weight_max": norm_w.max(),
-    }
+    metrics = {}
+    if collect_metrics:
+        metrics = {
+            "critic_td_norm_mean": z.mean(),
+            "critic_filter_kept_fraction": mask_weight.mean() if args.critic_td_filter_enabled else z.new_ones(()),
+            "critic_pal_weight_max": norm_w.max(),
+        }
 
-    return (norm_w, metrics, z) if return_scores else (norm_w, metrics)
+    return norm_w, metrics
 
 
 def build_fastdsac(
@@ -2147,7 +2157,7 @@ def build_fastdsac(
         return prev * (1.0 - tau) + tau * cur
 
 
-    def update_main(data, oldmean_std1, oldmean_std2, raw_rewards=None, oldmean_std1_dn=None, oldmean_std2_dn=None):
+    def update_main(data, oldmean_std1, oldmean_std2, raw_rewards=None, oldmean_std1_dn=None, oldmean_std2_dn=None, *, collect_metrics=True, need_scores=False):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -2192,6 +2202,10 @@ def build_fastdsac(
                     entropy_cost = alpha * next_log_prob
                 critic_actions = actions.clamp(-1.0, 1.0) if args.critic_clip_actions else actions
                 current1, current2 = qnet(critic_observations, critic_actions)
+                per_weights = data.get("per_weights", None)
+                # PAL, filtering and replay feedback consume scores even on silent rounds.
+                score_required = (collect_metrics or need_scores or per_weights is not None
+                                  or args.critic_pal_enabled or args.critic_td_filter_enabled)
                 losses, scores, errors, emas, terms = [], [], [], [], []
                 for offset, route, bias, previous1, previous2 in (
                     (0, "ev", args.bias, oldmean_std1, oldmean_std2),
@@ -2214,31 +2228,35 @@ def build_fastdsac(
                         ema1 = ema_update_tensor(previous1, std1, tau, std1.device, std1.dtype)
                         ema2 = ema_update_tensor(previous2, std2, tau, std2.device, std2.dtype)
                         td_first, td_second = target_mean - mean1, target_mean - mean2
-                        score = (td_first.abs().float() + td_second.abs().float()) / (
-                            std1.detach().float() + std2.detach().float() + 2.0 * bias
-                        )
+                        if score_required:
+                            score = (td_first.abs().float() + td_second.abs().float()) / (
+                                std1.detach().float() + std2.detach().float() + 2.0 * bias
+                            )
                     terms.append((
                         two_scale_gaussian_terms(mean1, std1, td_first, target_sample, ema1, bias),
                         two_scale_gaussian_terms(mean2, std2, td_second, target_sample, ema2, bias),
                     ))
-                    scores.append(score)
-                    errors.append((td_first, td_second))
+                    if score_required:
+                        scores.append(score)
+                    if collect_metrics:
+                        errors.append((td_first, td_second))
                     emas.append((ema1, ema2))
-                    scale_metrics.update({
-                        "q_" + route + "_mean": ((mean1 + mean2) * 0.5).mean().detach(),
-                        "q_" + route + "_std": ((std1 + std2) * 0.5).mean().detach(),
-                        "td_norm_" + route: score.mean(),
-                    })
-                td_scores = torch.maximum(scores[0], scores[1])
-                td1, td2 = errors[0][0] + errors[1][0], errors[0][1] + errors[1][1]
-                qf1, qf2 = current1[0] + current1[2], current2[0] + current2[2]
-                per_weights = data.get("per_weights", None)
+                    if collect_metrics:
+                        scale_metrics.update({
+                            "q_" + route + "_mean": ((mean1 + mean2) * 0.5).mean().detach(),
+                            "q_" + route + "_std": ((std1 + std2) * 0.5).mean().detach(),
+                            "td_norm_" + route: score.mean(),
+                        })
+                td_scores = torch.maximum(scores[0], scores[1]) if score_required else None
+                if collect_metrics:
+                    td1, td2 = errors[0][0] + errors[1][0], errors[0][1] + errors[1][1]
+                    qf1, qf2 = current1[0] + current1[2], current2[0] + current2[2]
                 per_td_errors = td_scores if per_weights is not None else None
-                norm_w, priority_metrics, td_scores = compute_critic_priority_weights(
-                    td1, td2, current1[1].detach(), current2[1].detach(), bootstrap,
-                    raw_rewards, args, per_weights, return_scores=True, combined_scores=td_scores,
-                )
-                weights = norm_w if norm_w is not None else per_weights
+                weights, priority_metrics = per_weights, {}
+                if args.critic_pal_enabled or args.critic_td_filter_enabled:
+                    weights, priority_metrics = _normalize_priority_scores(
+                        td_scores, bootstrap, raw_rewards, args, per_weights, collect_metrics
+                    )
                 # Normalize each route by its detached EMA std so Event and Dense gradients stay balanced across scales.
                 for route_terms, (ema1, ema2) in zip(terms, emas):
                     route_scale = (0.5 * (ema1 + ema2)).detach().clamp_min(TWO_SCALE_LOSS_SCALE_FLOOR)
@@ -2331,7 +2349,8 @@ def build_fastdsac(
                 if per_weights is not None:
                     per_td_errors = (td1.float().abs() + td2.float().abs()) * 0.5
                 norm_w, priority_metrics, td_scores = compute_critic_priority_weights(
-                    td1, td2, qf1_std_detach, qf2_std_detach, bootstrap, raw_rewards, args, per_weights, return_scores=True
+                    td1, td2, qf1_std_detach, qf2_std_detach, bootstrap, raw_rewards, args, per_weights, return_scores=True,
+                    collect_metrics=collect_metrics,
                 )
                 if norm_w is not None:
                     qf1_terms = qf1_terms * norm_w
@@ -2360,6 +2379,11 @@ def build_fastdsac(
             scaler.update()
         else:
             q_optimizer.step()
+        if not collect_metrics:
+            state = {"mean_std1": mean_std1, "mean_std2": mean_std2}
+            if args.two_scale_critic_enabled:
+                state.update(mean_std1_dn=emas[1][0], mean_std2_dn=emas[1][1])
+            return state, per_td_errors, td_scores if need_scores else None
         return {
             "critic_grad_norm": critic_grad_norm.detach(),
             "qf_loss": qf_loss.detach(),
@@ -2376,7 +2400,7 @@ def build_fastdsac(
         )
 
 
-    def update_pol(data, *, update_actor, update_alpha, log_actor=False):
+    def update_pol(data, *, update_actor, update_alpha, log_actor=False, collect_metrics=True):
         saturation = {} if log_actor else None
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
@@ -2459,7 +2483,8 @@ def build_fastdsac(
             total_loss = actor_loss + alpha_loss if update_actor and update_alpha else (
                 actor_loss if update_actor else alpha_loss
             )
-            entropy = -new_log_prob.mean()
+            if collect_metrics:
+                entropy = -new_log_prob.detach().mean()
         if log_actor:
             dq_da, = torch.autograd.grad(qf_value.float().mean(), new_actions, retain_graph=True)
             dq_da_detached = dq_da.detach().float()
@@ -2483,7 +2508,7 @@ def build_fastdsac(
             saturation["mu_output_grad_norm"] = torch.cat(
                 [parameter.grad.detach().float().flatten() for parameter in mu_output]
             ).norm()
-        metrics = {"entropy": entropy.detach(), **(saturation or {})}
+        metrics = {"entropy": entropy, **(saturation or {})} if collect_metrics else {}
         if update_actor:
             if use_scaler and not log_actor:
                 scaler.unscale_(actor_optimizer)
@@ -2495,7 +2520,8 @@ def build_fastdsac(
                 scaler.step(actor_optimizer)
             else:
                 actor_optimizer.step()
-            metrics.update(actor_grad_norm=actor_grad_norm.detach(), actor_loss=actor_loss.detach(), **demo_metrics)
+            if collect_metrics:
+                metrics.update(actor_grad_norm=actor_grad_norm.detach(), actor_loss=actor_loss.detach(), **demo_metrics)
         if update_alpha:
             if use_scaler:
                 scaler.unscale_(alpha_optimizer)
@@ -2509,7 +2535,8 @@ def build_fastdsac(
                 alpha_optimizer.step()
             with torch.no_grad():
                 log_alpha.clamp_(LOG_ALPHA_MIN, LOG_ALPHA_MAX)
-            metrics.update(alpha_grad_norm=alpha_grad_norm.detach(), alpha_loss=alpha_loss.detach())
+            if collect_metrics:
+                metrics.update(alpha_grad_norm=alpha_grad_norm.detach(), alpha_loss=alpha_loss.detach())
         if log_actor:
             metrics["mu_output_update_norm"] = torch.cat([
                 (parameter.detach() - before).float().flatten()
@@ -2519,10 +2546,13 @@ def build_fastdsac(
             scaler.update()
         return metrics
 
+    # Checkpoints load in place, so the parameter lists stay valid across resume.
+    critic_pair = (list(qnet.parameters()), list(qnet_target.parameters()))
+    if actor_target is not None:
+        actor_pair = (list(actor.parameters()), list(actor_target.parameters()))
+
     @torch.no_grad()
-    def soft_update(src, tgt, tau: float):
-        src_ps = [p.data for p in src.parameters()]
-        tgt_ps = [p.data for p in tgt.parameters()]
+    def soft_update(src_ps, tgt_ps, tau: float):
         torch._foreach_mul_(tgt_ps, 1.0 - tau)
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
@@ -2533,11 +2563,14 @@ def build_fastdsac(
         update_main = torch.compile(update_main, mode=compile_mode)
         update_pol = torch.compile(update_pol, mode=compile_mode)
         policy = torch.compile(policy, mode=None)
-        normalize_obs = torch.compile(obs_normalizer.forward, mode=None)
-        normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None)
+        normalize_obs = torch.compile(obs_normalizer.forward, mode=None) if args.obs_normalization else obs_normalizer.forward
+        normalize_critic_obs = (torch.compile(critic_obs_normalizer.forward, mode=None)
+                                if args.obs_normalization else critic_obs_normalizer.forward)
         if args.reward_normalization:
             update_stats = torch.compile(reward_normalizer.update_stats, mode=None)
-        normalize_reward = torch.compile(reward_normalizer.forward, mode=None)
+            normalize_reward = torch.compile(reward_normalizer.forward, mode=None)
+        else:
+            normalize_reward = reward_normalizer.forward
     else:
         normalize_obs = obs_normalizer.forward
         normalize_critic_obs = critic_obs_normalizer.forward
@@ -2566,47 +2599,54 @@ def build_fastdsac(
     def update(
         data, global_step, update_index, logs_dict=None, *, priority_feedback=None, log_target=False,
         log_actor=False, critic_step=None, schedule=None, agent_steps=None,
-        actor_observations=None, td_feedback=None,
+        actor_observations=None, td_feedback=None, collect_metrics=True,
     ):
         # update_index is zero-based within the current num_updates block.
-        if logs_dict is None:
+        collect_metrics = collect_metrics or log_target or log_actor
+        if collect_metrics and logs_dict is None:
             logs_dict = TensorDict()
-        data["observations"] = normalize_obs(data["observations"])
-        data["next"]["observations"] = normalize_obs(
-            data["next"]["observations"]
-        )
-        if envs.asymmetric_obs:
-            data["critic_observations"] = normalize_critic_obs(
-                data["critic_observations"]
+        if args.obs_normalization:
+            data["observations"] = normalize_obs(data["observations"])
+            data["next"]["observations"] = normalize_obs(
+                data["next"]["observations"]
             )
-            data["next"]["critic_observations"] = normalize_critic_obs(
-                data["next"]["critic_observations"]
-            )
+            if envs.asymmetric_obs:
+                data["critic_observations"] = normalize_critic_obs(
+                    data["critic_observations"]
+                )
+                data["next"]["critic_observations"] = normalize_critic_obs(
+                    data["next"]["critic_observations"]
+                )
         raw_rewards = data["next"]["rewards"]
-        rewards = normalize_reward(raw_rewards)
-        data["next"]["rewards"] = rewards if args.reward_scale == 1.0 else rewards * args.reward_scale
+        if args.reward_normalization or args.reward_scale != 1.0:
+            keys = ("rewards", "rewards_ev", "rewards_dn") if args.two_scale_critic_enabled else ("rewards",)
+            for key in keys:
+                reward = data["next", key]
+                if args.reward_normalization:
+                    reward = normalize_reward(reward)
+                data["next", key] = reward if args.reward_scale == 1.0 else reward * args.reward_scale
         if args.two_scale_critic_enabled:
-            for route in ("ev", "dn"):
-                key = ("next", "rewards_" + route)
-                data[key] = normalize_reward(data[key]) * args.reward_scale
             critic_logs, per_td_errors, target = update_main(
                 data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards,
                 meanstd["mean_std1_dn"], meanstd["mean_std2_dn"],
+                collect_metrics=collect_metrics, need_scores=td_feedback is not None,
             )
             for name in ("mean_std1_dn", "mean_std2_dn"):
                 meanstd[name] = critic_logs[name].clone()
         else:
             critic_logs, per_td_errors, target = update_main(
-                data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards
+                data, meanstd["mean_std1"], meanstd["mean_std2"], raw_rewards,
+                collect_metrics=collect_metrics, need_scores=td_feedback is not None,
             )
         if td_feedback is not None:
-            td_feedback(target[5])
+            td_feedback(target[5] if collect_metrics else target)
         # Clone outside torch.compile so CUDAGraphs (reduce-overhead) never alias state across steps.
         meanstd["mean_std1"] = critic_logs["mean_std1"].clone()
         meanstd["mean_std2"] = critic_logs["mean_std2"].clone()
-        logs_dict.update(critic_logs)
-        if "is_demo" in data:
-            logs_dict["demo/ratio"] = data["is_demo"].float().mean()
+        if collect_metrics:
+            logs_dict.update(critic_logs)
+            if "is_demo" in data:
+                logs_dict["demo/ratio"] = data["is_demo"].float().mean()
         if priority_feedback is not None:
             priority_feedback(data, per_td_errors)
         if args.target_entropy_end is not None:
@@ -2643,13 +2683,16 @@ def build_fastdsac(
             diagnostics = log_actor and actor_due
             policy_update = update_pol_diagnostics if diagnostics else update_pol
             policy_data = data if actor_observations is None else {"observations": normalize_obs(actor_observations)}
-            logs_dict.update(policy_update(
-                policy_data, update_actor=actor_due, update_alpha=alpha_due, log_actor=diagnostics
-            ))
+            policy_logs = policy_update(
+                policy_data, update_actor=actor_due, update_alpha=alpha_due, log_actor=diagnostics,
+                collect_metrics=collect_metrics,
+            )
+            if collect_metrics:
+                logs_dict.update(policy_logs)
         if actor_due and actor_target is not None:
-            soft_update(actor, actor_target, actor_target_tau)
+            soft_update(*actor_pair, actor_target_tau)
         if target_due:
-            soft_update(qnet, qnet_target, args.tau)
+            soft_update(*critic_pair, args.tau)
         return logs_dict
 
     warm_start_schedulers = False

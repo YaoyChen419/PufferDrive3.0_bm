@@ -185,9 +185,13 @@ def test_compiled_two_scale_update(backbone):
     batch["next", "rewards_ev"] = torch.ones(16, device="cuda")
     batch["next", "rewards_dn"] = torch.full((16,), 0.001, device="cuda")
     batch["next", "rewards"] = batch["next", "rewards_ev"] + batch["next", "rewards_dn"]
-    for step in (128, 130, 132):
+    for step in (128, 130, 132, 134, 136, 138):
         torch.compiler.cudagraph_mark_step_begin()
-        logs = learner.update(batch.clone(), step, 0)
+        record = step in (132, 138)
+        logs = learner.update(batch.clone(), step, 0, collect_metrics=record)
+        if not record:
+            assert logs is None
+            continue
         assert torch.isfinite(logs["qf_loss_ev"])
         assert torch.isfinite(logs["qf_loss_dn"])
 
@@ -267,3 +271,30 @@ def test_two_scale_priority_feedback(replay_kind):
         assert torch.any(replay.priority_mass != 1.0)
     assert torch.isfinite(logs["td_norm_ev"])
     assert torch.isfinite(logs["td_norm_dn"])
+
+
+@pytest.mark.parametrize("pal", [False, True])
+def test_silent_update_preserves_training(pal):
+    args = BaseArgs(cuda=False, compile=False, obs_normalization=False,
+                    two_scale_critic_enabled=True, critic_pal_enabled=pal)
+    batch = _make_batch()
+    batch["next", "rewards_ev"] = torch.randn(16)
+    batch["next", "rewards_dn"] = torch.randn(16) * 0.01
+
+    def run(record):
+        torch.manual_seed(42)
+        learner = build_fastdsac(
+            args, 3, 2, "cpu", actor_factory=lambda: Actor(3, 2, 1, 8),
+            critic_factory=lambda: Critic(3, 2, 8, args.v_min, args.v_max, two_scale_critic_enabled=True),
+        )
+        feedback = []
+        for step in range(4):
+            logs = learner.update(batch.clone(), step, 0, collect_metrics=record or step == 3,
+                                  td_feedback=feedback.append if step == 2 else None,
+                                  schedule=(True, True, True))
+        return (learner.actor.state_dict(), learner.qnet.state_dict(), learner.qnet_target.state_dict(),
+                learner.log_alpha, learner.meanstd.to_dict(), learner.q_optimizer.state_dict(),
+                learner.actor_optimizer.state_dict(), learner.alpha_optimizer.state_dict(),
+                feedback, logs.to_dict(), torch.get_rng_state())
+
+    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)

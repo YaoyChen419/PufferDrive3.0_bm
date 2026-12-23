@@ -1633,6 +1633,7 @@ class FastDSACMonitor(TrainingDashboard):
         self.losses = {}
         if stats["updates"] > self.last_updates:
             self.losses = {key: float(value) for key, value in stats["losses"].items()}
+            stats["losses"] = self.losses.copy()
             self.last_updates = stats["updates"]
 
         logs = {
@@ -2004,8 +2005,10 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                         log_actor=update_index == actor_log_index,
                         schedule=schedule, agent_steps=stats["agent_steps"],
                         actor_observations=actor_observations, td_feedback=td_feedback,
+                        collect_metrics=should_log,
                     )
-                    logs.update(prescreen_diag)
+                    if logs is not None and prescreen_diag:
+                        logs.update(prescreen_diag)
                     del batch
                     stats["updates"] += 1
                     stats["utd_critic_updates"] += 1
@@ -2017,6 +2020,8 @@ def run_fastdsac(collector, replay, learner, monitor, config, start_round, stop_
                         if actor_due:
                             flops_per_transition += monitor.actor_flops_per_transition
                         monitor.update_flops += batch_count * flops_per_transition
+                if should_log and not updates:
+                    stats["losses"] = {}
                 if logs is not None:
                     if demo is not None:
                         for name, value in stats["losses"].items():
